@@ -22,7 +22,7 @@ public final class IntercoolerConfig {
     // Live values — read by all mod code
     // -------------------------------------------------------------------------
 
-    private static volatile int     compressionLevel     = 4;
+    private static volatile int     compressionLevel     = 7;
     private static volatile int     regionCacheSize      = 256;
     private static volatile boolean backupEnabled        = true;
     private static volatile int     backupMinChangedChunks = 32;
@@ -44,6 +44,10 @@ public final class IntercoolerConfig {
     private static volatile String  backupCompressionAlgorithm = ZSTD;
     private static volatile String  idleRecompressAlgorithm    = ZSTD;
     private static volatile boolean backupOnConvert = true;
+    private static volatile boolean hotDictionaryEnabled = true;
+    private static volatile int     coldCompressionLevel = 22;
+    private static volatile boolean coldStripLight = false;
+    private static volatile int     coldThreads = 1;
 
     // -------------------------------------------------------------------------
     // Getters — called everywhere in mod logic
@@ -73,6 +77,10 @@ public final class IntercoolerConfig {
     public static String  getBackupCompressionAlgorithm() { return backupCompressionAlgorithm; }
     public static String  getIdleRecompressAlgorithm()    { return idleRecompressAlgorithm; }
     public static boolean isBackupOnConvert()             { return backupOnConvert; }
+    public static boolean isHotDictionaryEnabled()        { return hotDictionaryEnabled; }
+    public static int     getColdCompressionLevel()       { return coldCompressionLevel; }
+    public static boolean isColdStripLight()              { return coldStripLight; }
+    public static int     getColdThreads()                { return coldThreads; }
 
 
     // -------------------------------------------------------------------------
@@ -124,6 +132,15 @@ public final class IntercoolerConfig {
         IntercoolerConfig.pruneMinRegionQuietHours = Math.max(0, pruneMinRegionQuietHours);
         IntercoolerConfig.idleRecompressAlgorithm = normalizeAlgorithm(idleRecompressAlgorithm);
         IntercoolerConfig.backupCompressionAlgorithm = normalizeAlgorithm(backupCompressionAlgorithm);
+    }
+
+    /** Intercooler tiering options, pushed separately from update(). */
+    public static void setTiering(boolean hotDictionaryEnabled, int coldCompressionLevel,
+                                  boolean coldStripLight, int coldThreads) {
+        IntercoolerConfig.hotDictionaryEnabled = hotDictionaryEnabled;
+        IntercoolerConfig.coldCompressionLevel = Math.max(1, Math.min(22, coldCompressionLevel));
+        IntercoolerConfig.coldStripLight = coldStripLight;
+        IntercoolerConfig.coldThreads = Math.max(1, Math.min(2, coldThreads));
     }
 
     /** Pushed separately from update() so existing update(...) callers stay unchanged. */

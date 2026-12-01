@@ -292,8 +292,11 @@ public final class IntercoolerRuntime {
             return;
         }
 
+        // The caller (usually the server thread on save-all flush or shutdown)
+        // is blocked until this finishes, so use every core: nothing else useful
+        // can run meanwhile.
         int threadCount = Math.min(regions.size(),
-                Math.max(1, Math.min(Runtime.getRuntime().availableProcessors() / 2, 4)));
+                Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 8)));
         if (threadCount <= 1) {
             IOException first = null;
             for (LinearRegionFile region : regions) {
@@ -528,11 +531,9 @@ public final class IntercoolerRuntime {
         migrateLegacyBackups();
         loadPins();
         recoverStartupTempFiles();
-        if (IntercoolerConfig.isBulkConvertOnLoad()) {
-            BulkMcaConverter.convertAll(worldRoot);
-        } else {
-            BulkMcaConverter.start(worldRoot);
-        }
+        // Always convert old .mca regions on a background thread. Converting
+        // them during startup used to hold the server thread for seconds.
+        BulkMcaConverter.start(worldRoot);
     }
 
     public void onServerStopping() {
@@ -586,13 +587,10 @@ public final class IntercoolerRuntime {
 
     public void onLevelSave() {
         if (flushExecutor == null || flushExecutor.isShutdown()) return;
-        if (!dedicatedServer) {
-            // Integrated servers share a JVM with the client render thread.
-            // Draining full-region compression work in the background causes
-            // visible multi-second stalls while exploring, so singleplayer
-            // relies on vanilla save barriers instead of async save draining.
-            return;
-        }
+        // Intercooler hot flushes only compress the chunks that changed since
+        // the last flush (per-chunk frames), so draining saves in the background
+        // is cheap on integrated servers too. It also keeps the blocking
+        // save-all/shutdown barrier short, because little is left dirty by then.
 
         int queued = 0;
         for (LinearRegionFile region : LinearRegionFile.ALL_OPEN) {

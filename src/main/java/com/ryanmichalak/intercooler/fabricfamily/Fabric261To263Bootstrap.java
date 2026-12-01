@@ -62,5 +62,6 @@ public final class Fabric261To263Bootstrap implements LoaderBootstrap {
                 cfg.backupCompressionAlgorithm
         );
         IntercoolerConfig.setBackupOnConvert(cfg.backupOnConvert);
+        IntercoolerConfig.setTiering(cfg.hotDictionary, cfg.coldCompressionLevel, cfg.coldStripLight, cfg.coldThreads);
     }
 }

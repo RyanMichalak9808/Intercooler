@@ -61,9 +61,8 @@ public final class FabricConfigIO {
         lines.add("");
 
         addInt(lines, "compressionLevel", config.compressionLevel,
-                "Zstd level used for normal .linear writes. Range: 1-22.",
-                "4-6 = recommended for normal server use.",
-                "22 = slowest, smallest output and is used by the idle recompressor.");
+                "Zstd level for hot writes. Only changed chunks are compressed, each as its",
+                "own small frame (about 0.3 ms per chunk at 7). Range: 1-22. Default = 7.");
         addInt(lines, "regionCacheSize", config.regionCacheSize,
                 "Maximum number of region files kept open in the cache.",
                 "Higher = faster repeated access across many regions.",
@@ -143,6 +142,20 @@ public final class FabricConfigIO {
                 "Only applies when backupEnabled = true.",
                 "Default = true");
 
+        addBool(lines, "hotDictionary", config.hotDictionary,
+                "Compress hot chunk frames with the built-in TTD-trained zstd dictionary.",
+                "Default = true");
+        addInt(lines, "coldCompressionLevel", config.coldCompressionLevel,
+                "Zstd level for cold (idle) recompression of whole regions. Range: 1-22.",
+                "Default = 22");
+        addBool(lines, "coldStripLight", config.coldStripLight,
+                "Drop stored light from cold regions; Minecraft relights them on load (light thread).",
+                "Much smaller worlds, slower first load of cold chunks.",
+                "Default = false");
+        addInt(lines, "coldThreads", config.coldThreads,
+                "Low-priority threads for cold recompression. Range: 1-2.",
+                "Default = 1");
+
         try {
             Files.createDirectories(path.getParent());
             Files.write(path, lines);
@@ -191,6 +204,10 @@ public final class FabricConfigIO {
                     case "idleRecompressAlgorithm" -> config.idleRecompressAlgorithm = parseAlgorithm(key, value, config.idleRecompressAlgorithm);
                     case "backupCompressionAlgorithm" -> config.backupCompressionAlgorithm = parseAlgorithm(key, value, config.backupCompressionAlgorithm);
                     case "backupOnConvert" -> config.backupOnConvert = parseBoolean(key, value, config.backupOnConvert);
+                    case "hotDictionary" -> config.hotDictionary = parseBoolean(key, value, config.hotDictionary);
+                    case "coldCompressionLevel" -> config.coldCompressionLevel = parseInt(key, value, config.coldCompressionLevel);
+                    case "coldStripLight" -> config.coldStripLight = parseBoolean(key, value, config.coldStripLight);
+                    case "coldThreads" -> config.coldThreads = parseInt(key, value, config.coldThreads);
                     default -> {}
                 }
             }

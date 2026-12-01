@@ -90,6 +90,11 @@ class ZstdStreamingFallbackTest {
         // This write goes through the fallback, which is also what switches streaming off.
         LinearTestData.writeRegion(live,
                 Map.of(new ChunkPos(0, 0), LinearTestData.simpleChunk("fallback", 0, 0)));
+        // Intercooler hot writes use per-chunk frames, not streaming; a streaming
+        // compression call (as cold recompression makes) is what trips the fallback.
+        byte[] probe = sampleData(4096);
+        byte[] probeOut = new byte[(int) ZstdSupport.compressBound(probe.length)];
+        ZstdSupport.compressStream(probeOut, 0, probeOut.length, probe, 0, probe.length, 3);
         assertFalse(ZstdSupport.isStreamingSupported());
 
         Path backup = tempDir.resolve("region/backups/r.0.0.linear.bak");

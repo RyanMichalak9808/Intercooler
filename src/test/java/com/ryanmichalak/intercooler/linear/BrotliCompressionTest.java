@@ -60,18 +60,14 @@ class BrotliCompressionTest {
         CompressionAlgorithm.Encoded before = CompressionAlgorithm.decode(beforeEncoded.compressionLevel & 0xFF);
         assertEquals(CompressionAlgorithm.Algorithm.ZSTD, before.algorithm());
 
-        // Recompress to Brotli exactly the way IdleRecompressor does for real -
-        // real BrotliSupport.compress() call, real header write, real CRC/size
-        // bookkeeping.
+        // In-place recompression now always produces the Intercooler cold
+        // format (column transform + zstd), whatever algorithm is requested.
         IdleRecompressor.RecompressResult result = IdleRecompressor.recompressFileTo(
                 file, file, CompressionAlgorithm.Algorithm.BROTLI, CompressionAlgorithm.BROTLI_QUALITY);
         assertEquals(IdleRecompressor.RecompressOutcome.UPGRADED, result.outcome());
-
-        // Confirm the file is now genuinely Brotli-encoded, not just "didn't crash".
         LinearRegionFile.EncodedLinearFile afterEncoded = LinearRegionFile.readEncodedLinearFile(file);
-        CompressionAlgorithm.Encoded after = CompressionAlgorithm.decode(afterEncoded.compressionLevel & 0xFF);
-        assertEquals(CompressionAlgorithm.Algorithm.BROTLI, after.algorithm());
-        assertEquals(CompressionAlgorithm.BROTLI_QUALITY, after.levelOrQuality());
+        assertEquals(IcRegionCodec.IC_VERSION, afterEncoded.version);
+        assertEquals(IcRegionCodec.TIER_COLD, afterEncoded.compressedBody[0]);
 
         // Read every chunk back through the REAL read path (the same one chunk
         // loading, the exporter, Voxy compat, and c2me all go through) and
@@ -89,16 +85,9 @@ class BrotliCompressionTest {
         assertTrue(LinearRegionFile.verifyOnDisk(file).ok);
     }
 
-    /**
-     * The exact bug caught during manual review, now locked in as a
-     * regression test: a Brotli-11 ("king tier") region must never be
-     * silently downgraded back to Zstd just because a config value points at
-     * Zstd. Checks BOTH entry points IdleRecompressor exposes, since
-     * recompressFile (used by the real scanning loop) and recompressFileTo
-     * (used directly by backups) each have their own "already optimal" gate.
-     */
+    /** A region that is already cold is left byte-for-byte alone by both entry points. */
     @Test
-    void brotli11FileResistsZstdTargetedRecompression() throws IOException, InterruptedException {
+    void coldFileIsNotRecompressedAgain() throws IOException, InterruptedException {
         Path file = tempDir.resolve("r.0.0.linear");
         LinearTestData.writeRegion(file, Map.of(
                 new ChunkPos(0, 0), LinearTestData.simpleChunk("hierarchy-test", 0, 0),
@@ -106,30 +95,15 @@ class BrotliCompressionTest {
         ));
 
         IdleRecompressor.RecompressResult upgraded = IdleRecompressor.recompressFileTo(
-                file, file, CompressionAlgorithm.Algorithm.BROTLI, CompressionAlgorithm.BROTLI_QUALITY);
-        assertEquals(IdleRecompressor.RecompressOutcome.UPGRADED, upgraded.outcome());
-        byte[] brotliBytes = Files.readAllBytes(file);
-
-        // Attempt to recompress DOWN to Zstd via recompressFileTo - must be refused.
-        IdleRecompressor.RecompressResult viaRecompressFileTo = IdleRecompressor.recompressFileTo(
                 file, file, CompressionAlgorithm.Algorithm.ZSTD, CompressionAlgorithm.ZSTD_LEVEL);
-        assertEquals(IdleRecompressor.RecompressOutcome.ALREADY_OPTIMAL, viaRecompressFileTo.outcome());
+        assertEquals(IdleRecompressor.RecompressOutcome.UPGRADED, upgraded.outcome());
+        byte[] coldBytes = Files.readAllBytes(file);
 
-        // Attempt again via recompressFile (the OTHER entry point, used by the
-        // real per-file scanning loop) - must ALSO refuse, independently.
-        IdleRecompressor.RecompressResult viaRecompressFile = IdleRecompressor.recompressFile(
-                file, CompressionAlgorithm.Algorithm.ZSTD, CompressionAlgorithm.ZSTD_LEVEL);
-        assertEquals(IdleRecompressor.RecompressOutcome.ALREADY_OPTIMAL, viaRecompressFile.outcome());
-
-        // The file on disk must be byte-for-byte untouched by either attempt.
-        byte[] afterBytes = Files.readAllBytes(file);
-        assertArrayEquals(brotliBytes, afterBytes,
-                "a Brotli-11 file must never be downgraded to Zstd by the recompressor");
-
-        LinearRegionFile.EncodedLinearFile encoded = LinearRegionFile.readEncodedLinearFile(file);
-        CompressionAlgorithm.Encoded decoded = CompressionAlgorithm.decode(encoded.compressionLevel & 0xFF);
-        assertEquals(CompressionAlgorithm.Algorithm.BROTLI, decoded.algorithm());
-        assertEquals(CompressionAlgorithm.BROTLI_QUALITY, decoded.levelOrQuality());
+        assertEquals(IdleRecompressor.RecompressOutcome.ALREADY_OPTIMAL, IdleRecompressor.recompressFileTo(
+                file, file, CompressionAlgorithm.Algorithm.ZSTD, CompressionAlgorithm.ZSTD_LEVEL).outcome());
+        assertEquals(IdleRecompressor.RecompressOutcome.ALREADY_OPTIMAL, IdleRecompressor.recompressFile(
+                file, CompressionAlgorithm.Algorithm.ZSTD, CompressionAlgorithm.ZSTD_LEVEL).outcome());
+        assertArrayEquals(coldBytes, Files.readAllBytes(file));
     }
 
     private static CompoundTag readChunk(LinearRegionFile region, ChunkPos pos) throws IOException {

@@ -75,6 +75,110 @@ public final class ZstdSupport {
         return bridge().getErrorName(code);
     }
 
+    // ---------------------------------------------------------------------
+    // Dictionary support (Intercooler hot frames). Uses plain reflection on the
+    // isolated zstd-jni classes; each call is tiny next to the compression work.
+    // ---------------------------------------------------------------------
+
+    private static volatile DictHandles dictHandles;
+
+    private record DictHandles(java.lang.reflect.Constructor<?> cctxCtor,
+                               java.lang.reflect.Method cctxSetLevel,
+                               java.lang.reflect.Method cctxLoadDict,
+                               java.lang.reflect.Method cctxCompress,
+                               java.lang.reflect.Constructor<?> dctxCtor,
+                               java.lang.reflect.Method dctxLoadDict,
+                               java.lang.reflect.Method dctxDecompress,
+                               java.lang.reflect.Method train) {}
+
+    private static DictHandles dictHandles() {
+        DictHandles h = dictHandles;
+        if (h != null) return h;
+        synchronized (ZstdSupport.class) {
+            if (dictHandles != null) return dictHandles;
+            try {
+                ClassLoader loader = bridge().loader;
+                Class<?> zstd = Class.forName("com.github.luben.zstd.Zstd", true, loader);
+                Class<?> cctx = Class.forName("com.github.luben.zstd.ZstdCompressCtx", true, loader);
+                Class<?> dctx = Class.forName("com.github.luben.zstd.ZstdDecompressCtx", true, loader);
+                h = new DictHandles(
+                        cctx.getConstructor(),
+                        cctx.getMethod("setLevel", int.class),
+                        cctx.getMethod("loadDict", byte[].class),
+                        cctx.getMethod("compressByteArray", byte[].class, int.class, int.class,
+                                byte[].class, int.class, int.class),
+                        dctx.getConstructor(),
+                        dctx.getMethod("loadDict", byte[].class),
+                        dctx.getMethod("decompressByteArray", byte[].class, int.class, int.class,
+                                byte[].class, int.class, int.class),
+                        zstd.getMethod("trainFromBuffer", byte[][].class, byte[].class));
+                dictHandles = h;
+                return h;
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("[Intercooler] zstd-jni dictionary API unavailable", e);
+            }
+        }
+    }
+
+    private static RuntimeException dictFailure(String what, Throwable t) {
+        Throwable cause = t instanceof java.lang.reflect.InvocationTargetException ite && ite.getCause() != null
+                ? ite.getCause() : t;
+        return new IllegalStateException("[Intercooler] zstd " + what + " failed: " + cause, cause);
+    }
+
+    /** Creates a compression context with {@code dict} (may be null) loaded at {@code level}. Not thread safe. */
+    static Object newDictCompressor(byte[] dict, int level) {
+        DictHandles h = dictHandles();
+        try {
+            Object ctx = h.cctxCtor().newInstance();
+            h.cctxSetLevel().invoke(ctx, level);
+            if (dict != null) h.cctxLoadDict().invoke(ctx, (Object) dict);
+            return ctx;
+        } catch (ReflectiveOperationException e) {
+            throw dictFailure("dict compressor", e);
+        }
+    }
+
+    static long compressWith(Object ctx, byte[] dst, int dstOff, int dstLen, byte[] src, int srcOff, int srcLen) {
+        try {
+            return (int) dictHandles().cctxCompress().invoke(ctx, dst, dstOff, dstLen, src, srcOff, srcLen);
+        } catch (ReflectiveOperationException e) {
+            throw dictFailure("dict compress", e);
+        }
+    }
+
+    /** Creates a decompression context with {@code dict} (may be null) loaded. Not thread safe. */
+    static Object newDictDecompressor(byte[] dict) {
+        DictHandles h = dictHandles();
+        try {
+            Object ctx = h.dctxCtor().newInstance();
+            if (dict != null) h.dctxLoadDict().invoke(ctx, (Object) dict);
+            return ctx;
+        } catch (ReflectiveOperationException e) {
+            throw dictFailure("dict decompressor", e);
+        }
+    }
+
+    static long decompressWith(Object ctx, byte[] dst, int dstOff, int dstLen, byte[] src, int srcOff, int srcLen) {
+        try {
+            return (int) dictHandles().dctxDecompress().invoke(ctx, dst, dstOff, dstLen, src, srcOff, srcLen);
+        } catch (ReflectiveOperationException e) {
+            throw dictFailure("dict decompress", e);
+        }
+    }
+
+    /** Trains a zstd dictionary of at most {@code size} bytes. Returns null if training failed. */
+    static byte[] trainDictionary(byte[][] samples, int size) {
+        byte[] buf = new byte[size];
+        try {
+            long n = (long) dictHandles().train().invoke(null, samples, buf);
+            if (n <= 0 || isError(n)) return null;
+            return Arrays.copyOf(buf, (int) n);
+        } catch (ReflectiveOperationException e) {
+            throw dictFailure("dictionary training", e);
+        }
+    }
+
     private static Bridge bridge() {
         Throwable injectedFailure = testFailure;
         if (injectedFailure != null) {

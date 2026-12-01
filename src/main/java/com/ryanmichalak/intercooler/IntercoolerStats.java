@@ -90,6 +90,21 @@ public final class IntercoolerStats {
     // Record helpers — called from LinearRegionFile and the mixin.
     // ------------------------------------------------------------------
 
+    // Cold tier (always recorded; cheap counters).
+    public static final LongAdder COLD_REGIONS = new LongAdder();
+    public static final LongAdder COLD_NS = new LongAdder();
+    public static final LongAdder COLD_RAW_BYTES = new LongAdder();
+    public static final LongAdder COLD_OUT_BYTES = new LongAdder();
+    public static final LongAdder COLD_COLUMN_FALLBACKS = new LongAdder();
+
+    public static void recordColdRecompress(long elapsedNs, long rawBytes, long outBytes, boolean usedColumns) {
+        COLD_REGIONS.increment();
+        COLD_NS.add(elapsedNs);
+        COLD_RAW_BYTES.add(rawBytes);
+        COLD_OUT_BYTES.add(outBytes);
+        if (!usedColumns) COLD_COLUMN_FALLBACKS.increment();
+    }
+
     public static void recordChunkRead(long elapsedNs) {
         if (!enabled) return;
         IntercoolerStats s = INSTANCE;

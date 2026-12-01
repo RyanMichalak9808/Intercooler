@@ -10,8 +10,24 @@ package com.ryanmichalak.intercooler.config;
  */
 public class FabricIntercoolerConfig {
 
-    /** Zstd level used for normal .linear writes. 4-6 is the usual sweet spot. */
-    public int compressionLevel = 4;
+    /** Zstd level for hot writes. Only changed chunks are compressed, each as its own frame. */
+    public int compressionLevel = 7;
+
+    /** Use the built-in TTD-trained zstd dictionary for hot chunk frames. */
+    public boolean hotDictionary = true;
+
+    /** Zstd level for cold (idle) recompression of a whole region. */
+    public int coldCompressionLevel = 22;
+
+    /**
+     * Drop stored sky/block light from cold regions. Minecraft relights those
+     * chunks on its light thread when they load again. Smaller worlds, slower
+     * first load of a cold chunk.
+     */
+    public boolean coldStripLight = false;
+
+    /** Low-priority threads for cold recompression (1 or 2). */
+    public int coldThreads = 1;
 
     /** Region files kept open in the cache. Higher is faster, lower uses less RAM. */
     public int regionCacheSize = 128;
@@ -79,10 +95,12 @@ public class FabricIntercoolerConfig {
      * happens automatically for the whole world, but runs in the background after
      * the server has finished starting.
      */
-    public boolean bulkConvertOnLoad = true;
+    public boolean bulkConvertOnLoad = false;
 
     public void validate() {
         compressionLevel     = clamp(compressionLevel,     1,  22);
+        coldCompressionLevel = clamp(coldCompressionLevel, 1,  22);
+        coldThreads          = clamp(coldThreads,          1,  2);
         regionCacheSize      = clamp(regionCacheSize,      8,  1024);
         backupMinChangedChunks = clamp(backupMinChangedChunks, 1, 1024);
         backupMinChangedKb = clamp(backupMinChangedKb, 64, 262144);

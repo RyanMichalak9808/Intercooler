@@ -73,7 +73,7 @@ public final class BulkMcaConverter {
                 RUNNING.set(false);
                 WORKER = null;
             }
-        }, "lr-mca-bulk-converter");
+        }, "intercooler-mca-converter");
         t.setDaemon(true);
         t.setPriority(Thread.MIN_PRIORITY + 1);
         WORKER = t;

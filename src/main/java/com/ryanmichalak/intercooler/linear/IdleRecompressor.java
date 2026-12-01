@@ -1,6 +1,7 @@
 package com.ryanmichalak.intercooler.linear;
 
 import com.ryanmichalak.intercooler.IntercoolerRuntime;
+import com.ryanmichalak.intercooler.IntercoolerStats;
 import com.ryanmichalak.intercooler.StoragePolicyManager;
 import com.ryanmichalak.intercooler.config.IntercoolerConfig;
 
@@ -90,9 +91,16 @@ public final class IdleRecompressor {
     private static volatile ExecutorService recompressExecutor = createRecompressExecutor();
     private static final Semaphore RECOMPRESS_SLOTS = new Semaphore(PARALLEL_RECOMPRESS_SLOTS);
 
+    /** Each job takes enough permits that at most config coldThreads (1-2) jobs run at once. */
+    private static int permitsPerJob() {
+        int threads = Math.max(1, Math.min(PARALLEL_RECOMPRESS_SLOTS,
+                com.ryanmichalak.intercooler.config.IntercoolerConfig.getColdThreads()));
+        return PARALLEL_RECOMPRESS_SLOTS / threads;
+    }
+
     private static ExecutorService createRecompressExecutor() {
         return Executors.newFixedThreadPool(PARALLEL_RECOMPRESS_SLOTS, r -> {
-            Thread t = new Thread(r, "lr-recompressor-worker");
+            Thread t = new Thread(r, "intercooler-cold-worker");
             t.setDaemon(true);
             t.setPriority(Thread.MIN_PRIORITY + 1);
             return t;
@@ -392,8 +400,9 @@ public final class IdleRecompressor {
                             "folder=" + folder.getFileName(), true);
                     return;
                 }
+                final int permits = permitsPerJob();
                 try {
-                    RECOMPRESS_SLOTS.acquire();
+                    RECOMPRESS_SLOTS.acquire(permits);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;
@@ -440,7 +449,7 @@ public final class IdleRecompressor {
                         IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {}: {}",
                                 p.getFileName(), e.getMessage());
                     } finally {
-                        RECOMPRESS_SLOTS.release();
+                        RECOMPRESS_SLOTS.release(permits);
                     }
                 });
 
@@ -546,6 +555,11 @@ public final class IdleRecompressor {
         if (hdr.getLong(0) != LINEAR_SIGNATURE) {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
         }
+        if (header[8] != IcRegionCodec.IC_VERSION || !isColdIcFile(path)) {
+            // Legacy .linear files and Intercooler hot files always get the cold treatment.
+            awaitHeapHeadroom(path);
+            return recompressFileTo(path, path, targetAlgorithm, targetLevelOrQuality);
+        }
         CompressionAlgorithm.Encoded current;
         try {
             current = CompressionAlgorithm.decode(header[17] & 0xFF);
@@ -569,10 +583,105 @@ public final class IdleRecompressor {
         return recompressFileTo(src, dst, targetAlgorithm, targetLevelOrQuality, false);
     }
 
+    /** True if the file is an Intercooler cold file (payload tier byte = cold). */
+    static boolean isColdIcFile(Path path) {
+        byte[] head = new byte[33];
+        try (java.io.InputStream in = Files.newInputStream(path)) {
+            if (in.readNBytes(head, 0, 33) < 33) return false;
+        } catch (IOException e) {
+            return false;
+        }
+        return head[8] == IcRegionCodec.IC_VERSION && head[32] == IcRegionCodec.TIER_COLD;
+    }
+
+    /**
+     * In-place cold recompression into the Intercooler cold format. Runs on a
+     * low-priority background thread. The swap only happens if no flush
+     * replaced the file while we were compressing (see {@link RegionFileGuard}).
+     */
+    static RecompressResult recompressToCold(Path path, int level) throws IOException {
+        RegionFileGuard.Entry guard = RegionFileGuard.of(path);
+        long generationAtRead = guard.generation();
+        LinearRegionFile.EncodedLinearFile encoded = LinearRegionFile.readEncodedLinearFile(path);
+        if (encoded.headerSignature != LINEAR_SIGNATURE || encoded.footerSignature != LINEAR_SIGNATURE) {
+            return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
+        }
+        int oldLen = encoded.compressedBodyLength;
+        boolean alreadyCold = encoded.version == IcRegionCodec.IC_VERSION
+                && oldLen > 0 && encoded.compressedBody[0] == IcRegionCodec.TIER_COLD;
+        if (!ZstdSupport.isStreamingSupported() && level > ZstdSupport.FALLBACK_ONE_SHOT_MAX_LEVEL) {
+            // Without streaming, a level-22 call would hold one long JNI critical section. Skip.
+            return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
+        }
+        int levelByte = CompressionAlgorithm.encodeZstd(level) & 0xFF;
+        if (alreadyCold && (encoded.compressionLevel & 0xFF) >= levelByte) {
+            return new RecompressResult(RecompressOutcome.ALREADY_OPTIMAL, 0L);
+        }
+        byte[] body;
+        try {
+            body = LinearRegionFile.decompressEncodedLinearFile(path, encoded).bytes;
+        } catch (IOException e) {
+            return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
+        }
+        if (isRegionUnstable(path) || guard.generation() != generationAtRead) {
+            return new RecompressResult(RecompressOutcome.UNSTABLE_SKIPPED, 0L);
+        }
+        IcRegionCodec.ColdResult cold = IcRegionCodec.encodeCold(body, level, IntercoolerConfig.isColdStripLight());
+        byte[] payload = cold.payload();
+        if (alreadyCold && payload.length >= oldLen) {
+            return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
+        }
+
+        CRC32 crc32 = new CRC32();
+        crc32.update(payload);
+        int chunkCount = 0;
+        ByteBuffer bh = ByteBuffer.wrap(body, 0, IcRegionCodec.INNER_HEADER_SIZE);
+        for (int i = 0; i < IcRegionCodec.CHUNKS; i++) {
+            if (bh.getInt() > 0) chunkCount++;
+            bh.getInt();
+        }
+        byte[] out = new byte[32 + payload.length + 8];
+        ByteBuffer ob = ByteBuffer.wrap(out);
+        ob.putLong(LINEAR_SIGNATURE);
+        ob.put(IcRegionCodec.IC_VERSION);
+        ob.putLong(encoded.newestTimestamp);
+        ob.put((byte) levelByte);
+        ob.putShort((short) chunkCount);
+        ob.putInt(payload.length);
+        ob.putLong(crc32.getValue());
+        ob.put(payload);
+        ob.putLong(LINEAR_SIGNATURE);
+
+        Path wip = path.resolveSibling(path.getFileName() + ".recompress.wip");
+        guard.lock.lock();
+        try {
+            // Re-check under the lock that serializes every file replacement:
+            // if any save landed since we read the file, our copy is stale.
+            if (guard.generation() != generationAtRead || isRegionUnstable(path)) {
+                return new RecompressResult(RecompressOutcome.UNSTABLE_SKIPPED, 0L);
+            }
+            Files.write(wip, out);
+            try {
+                Files.move(wip, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(wip, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+            guard.bump();
+        } finally {
+            guard.lock.unlock();
+            Files.deleteIfExists(wip);
+        }
+        IntercoolerStats.recordColdRecompress(cold.encodeNs(), body.length, payload.length, cold.usedColumns());
+        return new RecompressResult(RecompressOutcome.UPGRADED, oldLen - (long) payload.length);
+    }
+
     static RecompressResult recompressFileTo(
             Path src, Path dst, CompressionAlgorithm.Algorithm targetAlgorithm, int targetLevelOrQuality,
             boolean reuseBuffers)
             throws IOException {
+        if (src.toAbsolutePath().normalize().equals(dst.toAbsolutePath().normalize())) {
+            return recompressToCold(src, IntercoolerConfig.getColdCompressionLevel());
+        }
         reuseBuffers = reuseBuffers && !SMALL_HEAP;
         if (targetAlgorithm == CompressionAlgorithm.Algorithm.ZSTD
                 && !ZstdSupport.isStreamingSupported()
@@ -593,7 +702,7 @@ public final class IdleRecompressor {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
         }
 
-        byte  version    = encoded.version;
+        byte  version    = 1; // copies (backups) are always classic .linear v1 bodies
         long  newestTs   = encoded.newestTimestamp;
         short chunkCount = encoded.chunkCount;
 
@@ -617,6 +726,7 @@ public final class IdleRecompressor {
         byte[] body;
         int bodyLen;
         if (reuseBuffers
+                && encoded.version != IcRegionCodec.IC_VERSION
                 && targetAlgorithm == CompressionAlgorithm.Algorithm.ZSTD
                 && current.algorithm() == CompressionAlgorithm.Algorithm.ZSTD) {
             // Common backup case (live Zstd file -> Zstd backup): decompress straight into the
