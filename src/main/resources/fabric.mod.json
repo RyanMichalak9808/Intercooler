@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "intercooler",
+  "version": "${version}",
+  "icon": "assets/intercooler/icon.png",
+  "name": "Intercooler",
+  "description": "Server-side world compression for Turbocharged Terrain Diffusion. Fast hot writes, deep cold recompression, never on the tick thread. Fork of Bugfunbug's LinearReader.",
+  "authors": ["RyanMichalak9808"],
+  "contributors": ["Bugfunbug (original LinearReader)"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.ryanmichalak.intercooler.Intercooler"],
+    "client": ["com.ryanmichalak.intercooler.Intercooler"],
+    "modmenu": [
+      "com.ryanmichalak.intercooler.config.ModMenuSupport"
+    ]
+  },
+  "mixins": ["intercooler.mixins.json"],
+  "depends": {
+    "fabricloader":  "${fabric_loader_dependency_range}",
+    "minecraft":     "${minecraft_dependency_range}",
+    "java":          ">=25",
+    "fabric-api":    "*"
+  },
+  "breaks": {
+    "linearreader": "*"
+  },
+  "contact": {
+    "sources": "https://github.com/RyanMichalak9808/Intercooler",
+    "issues": "https://github.com/RyanMichalak9808/Intercooler/issues"
+  }
+}

@@ -1,383 +1,123 @@
-import org.gradle.util.GradleVersion
-
 plugins {
-    id 'base'
-    id 'net.neoforged.moddev' version '2.0.147' apply false
+    id 'net.fabricmc.fabric-loom' version '1.19.6'
+    id 'maven-publish'
 }
 
-def targetOrNull = { String path ->
-    findProject(path)
+version = project.mod_version
+group = project.mod_group_id
+
+base {
+    archivesName = project.mod_id
 }
 
-def requireIncludedTarget = { String label, Project target ->
-    if (target == null) {
-        throw new GradleException("${label} is not included in this Gradle runtime. "
-                + "Use Gradle 8 for pre-26.1 targets and Gradle 9 for post-26.1.")
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+    withSourcesJar()
+}
+
+loom {
+    mixin {
+        defaultRefmapName = 'intercooler.refmap.json'
     }
 }
 
-def fabric1201Target = targetOrNull(':targets:fabric_1_20_to_1_20_1')
-def fabric1202To1204Target = targetOrNull(':targets:fabric_1_20_2_to_1_20_4')
-def fabric1205To1214Target = targetOrNull(':targets:fabric_1_20_5_to_1_21_4')
-def fabric1215To12110Target = targetOrNull(':targets:fabric_1_21_5_to_1_21_10')
-def fabric12111Target = targetOrNull(':targets:fabric_1_21_11')
-def fabric261To262Target = targetOrNull(':targets:fabric_26_1_to_26_2')
-def fabric263Target = targetOrNull(':targets:fabric_26_3')
-def forge1201Target = targetOrNull(':targets:forge_1_20_to_1_20_1')
-def forge1202To1204Target = targetOrNull(':targets:forge_1_20_2_to_1_20_4')
-def forge1206To1214Target = targetOrNull(':targets:forge_1_20_6_to_1_21_4')
-def forge1215Target = targetOrNull(':targets:forge_1_21_5')
-def forge1216To12110Target = targetOrNull(':targets:forge_1_21_6_to_1_21_10')
-def forge12111Target = targetOrNull(':targets:forge_1_21_11')
-def forge261To262Target = targetOrNull(':targets:forge_26_1_to_26_2')
-def forge263Target = targetOrNull(':targets:forge_26_3')
-def neoforge1202To1204Target = targetOrNull(':targets:neoforge_1_20_2_to_1_20_4')
-def neoforge1205To121Target = targetOrNull(':targets:neoforge_1_20_5_to_1_21')
-def neoforge1211To1214Target = targetOrNull(':targets:neoforge_1_21_1_to_1_21_4')
-def neoforge1215To1217Target = targetOrNull(':targets:neoforge_1_21_5_to_1_21_7')
-def neoforge1218Target = targetOrNull(':targets:neoforge_1_21_8')
-def neoforge1219To12110Target = targetOrNull(':targets:neoforge_1_21_9_to_1_21_10')
-def neoforge12111Target = targetOrNull(':targets:neoforge_1_21_11')
-def neoforge261To262Target = targetOrNull(':targets:neoforge_26_1_to_26_2')
-def neoforge263Target = targetOrNull(':targets:neoforge_26_3')
+configurations {
+    zstdRuntime
+    brotliRuntime
+}
 
-def fabricTargets = [
-        fabric1201Target,
-        fabric1202To1204Target,
-        fabric1205To1214Target,
-        fabric1215To12110Target,
-        fabric12111Target,
-        fabric261To262Target,
-        fabric263Target
-].findAll { it != null }
+repositories {
+    mavenCentral()
+    maven { url = "https://maven.terraformersmc.com/" }
+}
 
-def forgeNeoForgeTargets = [
-        forge1201Target,
-        forge1202To1204Target,
-        forge1206To1214Target,
-        forge1215Target,
-        forge1216To12110Target,
-        forge12111Target,
-        forge261To262Target,
-        forge263Target,
-        neoforge1202To1204Target,
-        neoforge1205To121Target,
-        neoforge1211To1214Target,
-        neoforge1215To1217Target,
-        neoforge1218Target,
-        neoforge1219To12110Target,
-        neoforge12111Target,
-        neoforge261To262Target,
-        neoforge263Target
-].findAll { it != null }
-def liveTargets = fabricTargets + forgeNeoForgeTargets
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    implementation "com.terraformersmc:modmenu:${project.modmenu_version}"
+    compileOnly 'org.jetbrains:annotations:24.0.1'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 
-def dependsOnTask = { Task task, List<Project> targets, String taskName ->
-    targets.each { target ->
-        task.dependsOn target.tasks.named(taskName)
+    // zstd-jni is compiled against but loaded at runtime from a nested jar
+    // (META-INF/intercooler-libs) so it never clashes with another mod's copy.
+    compileOnly "com.github.luben:zstd-jni:${project.zstd_version}"
+    testImplementation "com.github.luben:zstd-jni:${project.zstd_version}"
+    zstdRuntime "com.github.luben:zstd-jni:${project.zstd_version}"
+
+    brotliRuntime "com.aayushatharva.brotli4j:brotli4j:${project.brotli_version}"
+    brotliRuntime "com.aayushatharva.brotli4j:native-linux-x86_64:${project.brotli_version}"
+    brotliRuntime "com.aayushatharva.brotli4j:native-linux-aarch64:${project.brotli_version}"
+    brotliRuntime "com.aayushatharva.brotli4j:native-windows-x86_64:${project.brotli_version}"
+    brotliRuntime "com.aayushatharva.brotli4j:native-osx-x86_64:${project.brotli_version}"
+    brotliRuntime "com.aayushatharva.brotli4j:native-osx-aarch64:${project.brotli_version}"
+}
+
+processResources {
+    def props = [
+            version                       : project.version,
+            minecraft_version             : project.minecraft_version,
+            loader_version                : project.loader_version,
+            fabric_loader_dependency_range: project.fabric_loader_dependency_range,
+            minecraft_dependency_range    : project.minecraft_dependency_range
+    ]
+    inputs.properties props
+    filteringCharset 'UTF-8'
+    filesMatching('fabric.mod.json') {
+        expand props
     }
 }
 
-tasks.register('compileAll') {
-    group = 'linearreader'
-    description = 'Compiles all live targets for this Gradle runtime.'
-    dependsOnTask(delegate, liveTargets, 'compileJava')
+tasks.withType(JavaCompile).configureEach {
+    options.release = 25
+    options.encoding = 'UTF-8'
 }
 
-tasks.register('compileFabric') {
-    group = 'linearreader'
-    description = 'Compiles all live Fabric targets for this Gradle runtime.'
-    dependsOnTask(delegate, fabricTargets, 'compileJava')
-}
-
-tasks.register('compileForgeNeoForge') {
-    group = 'linearreader'
-    description = 'Compiles all live Forge and NeoForge targets for this Gradle runtime.'
-    dependsOn tasks.named('compileForge')
-    dependsOn tasks.named('compileNeoForge')
-}
-
-tasks.register('compileForge') {
-    group = 'linearreader'
-    description = 'Compiles the Forge target.'
-    if (forge1201Target != null) {
-        dependsOn forge1201Target.tasks.named('compileJava')
+tasks.named('processTestResources', ProcessResources).configure {
+    from(configurations.zstdRuntime) {
+        into 'META-INF/intercooler-libs'
+        rename { 'zstd-jni.jar' }
     }
-    doFirst {
-        requireIncludedTarget('Forge target', forge1201Target)
+    from(configurations.brotliRuntime) {
+        into 'META-INF/intercooler-libs'
     }
 }
 
-tasks.register('compileNeoForge') {
-    group = 'linearreader'
-    description = 'Compiles the NeoForge target.'
-    if (neoforge1211To1214Target != null) {
-        dependsOn neoforge1211To1214Target.tasks.named('compileJava')
+tasks.named('test', Test).configure {
+    useJUnitPlatform()
+    maxHeapSize = '2g'
+}
+
+jar {
+    from('LICENSE') {
+        rename { 'LICENSE.txt' }
+        into '/'
     }
-    doFirst {
-        requireIncludedTarget('NeoForge target', neoforge1211To1214Target)
+    from('NOTICE.md') { into '/' }
+
+    from(configurations.zstdRuntime) {
+        into 'META-INF/intercooler-libs'
+        rename { 'zstd-jni.jar' }
     }
-}
-
-tasks.register('buildFabric') {
-    group = 'linearreader'
-    description = 'Builds all live Fabric targets for this Gradle runtime.'
-    dependsOnTask(delegate, fabricTargets, 'build')
-}
-
-tasks.register('buildForgeNeoForge') {
-    group = 'linearreader'
-    description = 'Builds all live Forge and NeoForge targets.'
-    dependsOn tasks.named('buildForge')
-    dependsOn tasks.named('buildNeoForge')
-}
-
-tasks.register('buildForge') {
-    group = 'linearreader'
-    description = 'Builds the Forge target.'
-    if (forge1201Target != null) {
-        dependsOn forge1201Target.tasks.named('build')
+    from(configurations.brotliRuntime) {
+        into 'META-INF/intercooler-libs'
     }
-    doFirst {
-        requireIncludedTarget('Forge target', forge1201Target)
-    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 
-tasks.register('buildNeoForge') {
-    group = 'linearreader'
-    description = 'Builds the NeoForge target.'
-    if (neoforge1211To1214Target != null) {
-        dependsOn neoforge1211To1214Target.tasks.named('build')
-    }
-    doFirst {
-        requireIncludedTarget('NeoForge target', neoforge1211To1214Target)
-    }
+// The .linear test corpus is generated, not committed. Tests depend on it.
+def corpusDir = layout.buildDirectory.dir('generated/test-corpus/corpus')
+tasks.register('generateTestCorpus', JavaExec) {
+    group = 'intercooler'
+    description = 'Regenerates the .linear/.mca test corpus used by the storage tests.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.ryanmichalak.intercooler.linear.LinearCorpusGenerator'
+    args corpusDir.get().asFile.absolutePath
+    outputs.dir corpusDir
 }
-
-tasks.register('cleanFabric') {
-    group = 'linearreader'
-    description = 'Cleans all live Fabric targets for this Gradle runtime.'
-    dependsOnTask(delegate, fabricTargets, 'clean')
-}
-
-tasks.register('cleanForgeNeoForge') {
-    group = 'linearreader'
-    description = 'Cleans all live Forge and NeoForge targets.'
-    dependsOn tasks.named('cleanForge')
-    dependsOn tasks.named('cleanNeoForge')
-}
-
-tasks.register('cleanForge') {
-    group = 'linearreader'
-    description = 'Cleans the Forge target.'
-    if (forge1201Target != null) {
-        dependsOn forge1201Target.tasks.named('clean')
-    }
-    doFirst {
-        requireIncludedTarget('Forge target', forge1201Target)
-    }
-}
-
-tasks.register('cleanNeoForge') {
-    group = 'linearreader'
-    description = 'Cleans the NeoForge target.'
-    if (neoforge1211To1214Target != null) {
-        dependsOn neoforge1211To1214Target.tasks.named('clean')
-    }
-    doFirst {
-        requireIncludedTarget('NeoForge target', neoforge1211To1214Target)
-    }
-}
-
-tasks.register('testFabric') {
-    group = 'linearreader'
-    description = 'Runs all live Fabric target tests for this Gradle runtime.'
-    dependsOnTask(delegate, fabricTargets, 'test')
-}
-
-tasks.register('testForgeNeoForge') {
-    group = 'linearreader'
-    description = 'Runs all live Forge and NeoForge target tests.'
-    dependsOn tasks.named('testForge')
-    dependsOn tasks.named('testNeoForge')
-}
-
-tasks.register('testForge') {
-    group = 'linearreader'
-    description = 'Runs the Forge target tests.'
-    if (forge1201Target != null) {
-        dependsOn forge1201Target.tasks.named('test')
-    }
-    doFirst {
-        requireIncludedTarget('Forge target', forge1201Target)
-    }
-}
-
-tasks.register('testNeoForge') {
-    group = 'linearreader'
-    description = 'Runs the NeoForge target tests.'
-    if (neoforge1211To1214Target != null) {
-        dependsOn neoforge1211To1214Target.tasks.named('test')
-    }
-    doFirst {
-        requireIncludedTarget('NeoForge target', neoforge1211To1214Target)
-    }
-}
-
-tasks.register('generateTestCorpus') {
-    group = 'linearreader'
-    description = 'Regenerates the shared .linear test corpus.'
-    if (fabric1201Target != null) {
-        dependsOn fabric1201Target.tasks.named('generateTestCorpus')
-    } else {
-        doFirst {
-            throw new GradleException('generateTestCorpus requires the Fabric 1.20 target (Gradle 8 runtime).')
-        }
-    }
-}
-
-tasks.register('buildAll') {
-    group = 'linearreader'
-    description = 'Builds all live targets for this Gradle runtime.'
-    dependsOnTask(delegate, liveTargets, 'build')
-}
-
-tasks.register('testAll') {
-    group = 'linearreader'
-    description = 'Runs the shared storage test suite in all live target environments for this Gradle runtime.'
-    dependsOnTask(delegate, liveTargets, 'test')
-}
-
-tasks.register('cleanAll') {
-    group = 'linearreader'
-    description = 'Cleans all live targets for this Gradle runtime.'
-    dependsOnTask(delegate, liveTargets, 'clean')
-}
-
-tasks.register('compileJava') {
-    group = 'build'
-    description = 'Compiles all live target Java sources for this Gradle runtime.'
-    dependsOn tasks.named('compileAll')
-}
-
-tasks.register('test') {
-    group = 'verification'
-    description = 'Runs all live target tests for this Gradle runtime.'
-    dependsOn tasks.named('testAll')
-}
-
-tasks.named('build').configure {
-    dependsOn tasks.named('buildAll')
-}
-
-tasks.named('clean').configure {
-    dependsOn tasks.named('cleanAll')
-}
-
-tasks.named('check').configure {
-    dependsOn tasks.named('testAll')
-}
-
-tasks.register('collectJars', Copy) {
-    group = 'linearreader'
-    description = 'Collects built mod jars from all live loader targets into root/build/collected-jars.'
-    dependsOn tasks.named('buildAll')
-    into layout.buildDirectory.dir('collected-jars')
-
-    fabricTargets.each { target ->
-        from(target.layout.buildDirectory.dir('libs')) {
-            include '*.jar'
-            exclude '*-sources.jar', '*-javadoc.jar'
-            into target.name
-        }
-    }
-
-    forgeNeoForgeTargets.each { target ->
-        from(target.layout.buildDirectory.dir('libs')) {
-            include '*.jar'
-            exclude '*-sources.jar', '*-javadoc.jar'
-            into target.name
-        }
-    }
-}
-
-def gradle9DelegateAvailable = GradleVersion.current() < GradleVersion.version('9.0')
-        && rootProject.file('gradlew9').exists()
-
-if (gradle9DelegateAvailable) {
-    def gradleUserHome = System.getenv('GRADLE_USER_HOME')
-            ?: rootProject.file('.gradle-user-home').absolutePath
-
-    def registerGradle9Delegate = { String taskName ->
-        def delegateTaskName = "gradle9${taskName.capitalize()}"
-        tasks.register(delegateTaskName, Exec) {
-            group = 'linearreader'
-            description = "Runs '${taskName}' for Gradle 9 targets (Fabric 26.1.x)."
-            workingDir rootProject.projectDir
-            environment 'GRADLE_USER_HOME', gradleUserHome
-            commandLine rootProject.file('gradlew9').absolutePath, taskName
-        }
-        tasks.named(taskName).configure {
-            dependsOn delegateTaskName
-        }
-    }
-
-    registerGradle9Delegate('cleanAll')
-    registerGradle9Delegate('buildAll')
-    registerGradle9Delegate('testAll')
-
-    tasks.register('gradle9CollectJars') {
-        group = 'linearreader'
-        description = 'Merges Fabric and Forge 26.1.x jars into collected-jars.'
-        dependsOn tasks.named('gradle9BuildAll')
-
-        doLast {
-            copy {
-                from(rootProject.layout.projectDirectory.dir('modules/targets/fabric_26_1_to_26_2/build/libs')) {
-                    include '*.jar'
-                    exclude '*-sources.jar', '*-javadoc.jar'
-                }
-                into layout.buildDirectory.dir('collected-jars/fabric_26_1_to_26_2')
-            }
-            copy {
-                from(rootProject.layout.projectDirectory.dir('modules/targets/fabric_26_3/build/libs')) {
-                    include '*.jar'
-                    exclude '*-sources.jar', '*-javadoc.jar'
-                }
-                into layout.buildDirectory.dir('collected-jars/fabric_26_3')
-            }
-            copy {
-                from(rootProject.layout.projectDirectory.dir('modules/targets/forge_26_1_to_26_2/build/libs')) {
-                    include '*.jar'
-                    exclude '*-sources.jar', '*-javadoc.jar'
-                }
-                into layout.buildDirectory.dir('collected-jars/forge_26_1_to_26_2')
-            }
-            copy {
-                from(rootProject.layout.projectDirectory.dir('modules/targets/forge_26_3/build/libs')) {
-                    include '*.jar'
-                    exclude '*-sources.jar', '*-javadoc.jar'
-                }
-                into layout.buildDirectory.dir('collected-jars/forge_26_3')
-            }
-            copy {
-                from(rootProject.layout.projectDirectory.dir('modules/targets/neoforge_26_1_to_26_2/build/libs')) {
-                    include '*.jar'
-                    exclude '*-sources.jar', '*-javadoc.jar'
-                }
-                into layout.buildDirectory.dir('collected-jars/neoforge_26_1_to_26_2')
-            }
-            copy {
-                from(rootProject.layout.projectDirectory.dir('modules/targets/neoforge_26_3/build/libs')) {
-                    include '*.jar'
-                    exclude '*-sources.jar', '*-javadoc.jar'
-                }
-                into layout.buildDirectory.dir('collected-jars/neoforge_26_3')
-            }
-        }
-    }
-
-    tasks.named('collectJars').configure {
-        finalizedBy tasks.named('gradle9CollectJars')
-    }
+tasks.named('test', Test).configure {
+    dependsOn tasks.named('generateTestCorpus')
+    classpath += files(layout.buildDirectory.dir('generated/test-corpus'))
 }
