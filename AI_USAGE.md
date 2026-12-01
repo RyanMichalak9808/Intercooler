@@ -1,37 +1,13 @@
-I am writing this document as I want to be as transparent as possible regarding my use of 
-AI in this mod and why I decided to make this mod public.
+# AI disclaimer
 
-I originally made this mod for private use. I had a small modded server with a couple of 
-friends and the world size was getting quite big. After some research I found Xymb's
-[Linear Region File Format](https://github.com/xymb-endcrystalme/LinearRegionFileFormatTools) 
-and I wanted to make use of it on Forge. I cannot code, nor do I have the time to learn how to, 
-so I used AI to make it for me.
+**The changes in this fork were made by AI.** I used an AI coding assistant (Claude Code) to write the code and documentation for Intercooler. I guided it, set the goals and decide what goes in. I'm not a professional modder, and most of the code here was written by the AI, not by me.
 
-When I saw that the mod worked quite well, I figured it might be fun to try and actually 
-release a mod. I had never done any sort of coding project, so I figured it would be interesting 
-to see what it is like. I never had any intention of making money off of LinearReader, and I never 
-will. I am not enrolled in the CurseForge Rewards Program and I disabled monetization on Modrinth.
-I don't really know how to prove that though, but if there's a way to I'd happily agree to do it.
+**I don't make any money from this.** There are no ads, paid tiers, donations or monetized downloads. It's free, and I'm sharing it because I wanted really good mods to play with and figured others might too.
 
-The AIs that I have used are:
-* Codex: Did most of the coding until recently.
-* Claude: Has done the rest of the coding, basically.
-* Gemini: Did a tiny bit of coding, and gave me some more technical ideas.
-* ChatGPT: Makes sure the wiki and other things I write align with my actual code.
+A few honest notes:
+- **Expect bugs.** This is a beta, and much of it has only been tested on a cloud server, not in real play. Back up your worlds and report problems.
+- **Credit where it's due.** Intercooler is a fork of [LinearReader](https://github.com/Bugfunbug/LinearReader) by Bugfunbug (MIT), which builds on Xymb's [Linear Region File Format](https://github.com/xymb-endcrystalme/LinearRegionFileFormatTools). LinearReader's own code was also written with AI tools, as its author explained in its original AI usage notes. See NOTICE.md.
+- **No copied assets.** Other mods were used only as inspiration. Code in this fork is original or comes from openly licensed sources that are credited.
+- **Not official.** This fork isn't affiliated with or endorsed by the original authors or by Mojang/Microsoft.
 
-I only use "Free Plans", as I do not want to give these AI companies money. I used Codex until the 
-usage for the free plan switched to reseting monthly, and currently I use Claude by sending ~1 
-prompt every five hours.
-
-LinearReader's logo, the static badges in the READMEs, the text of the READMEs, and most of the wiki 
-were created/written by me. (For the wiki and READMEs, I did use ChatGPT to make sure that what I say 
-is grammatically and technically correct). The non-static badges come from 
-[LukenSkyne's Badges](https://github.com/LukenSkyne/Badges) on GitHub. I also used 
-[Devin's Badges](https://intergrav.github.io/devins-badges-docs/badges/) for inspriation/reference.
-
-In short:
-* Code is 100% AI, but I check that it works as I intend.
-* Wiki and READMEs are AI-assisted, but I did spend time writing them myself.
-* Graphics are not AI generated.
-* Only free plans were used, no money was given to AI companies.
-* LinearReader is not monetized, nor will it ever be.
+If you're the author of something referenced here and want changes, contact me and I'll sort it out.
