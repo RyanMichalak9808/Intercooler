@@ -101,7 +101,7 @@ The commands are the same as LinearReader's, under `/intercooler` (for example `
 
 ## Installing and removing
 
-Download [`intercooler-1.0.0.jar`](https://github.com/RyanMichalak9808/LinearReaderEvolved/raw/main/releases/1.0.0/intercooler-1.0.0.jar)
+Download [`intercooler-1.0.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.0/intercooler-1.0.0.jar)
 (9 MB, Minecraft 26.3, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums and older builds are in
 [`releases/`](releases/).
 
