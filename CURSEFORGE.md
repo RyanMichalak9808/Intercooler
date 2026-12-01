@@ -2,7 +2,7 @@
 
 **Shrink your Minecraft world to about a third of its size, without slowing the server down. Server-side, works with vanilla clients and in singleplayer.**
 
-Intercooler replaces Minecraft's region file format with a compact, compressed one. It was built for [Turbocharged Terrain Diffusion](https://github.com/RyanMichalak9808/terrain-diffusion-mc), whose huge worlds fill up disks fast, but it works with **any** Fabric world.
+Intercooler replaces Minecraft's region file format with a compact, compressed one. It was built for [Turbocharged Terrain Diffusion](https://github.com/RyanMichalak9808/turbocharged-terrain-diffusion-mc), whose huge worlds fill up disks fast, but it works with **any** Fabric world.
 
 It is a fork of [LinearReader](https://github.com/Bugfunbug/LinearReader) by Bugfunbug. It keeps LinearReader's region cache, backups, chunk pruning and commands, and replaces the storage format and compression with a faster, smaller two-tier design.
 
