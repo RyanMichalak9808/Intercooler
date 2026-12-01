@@ -23,8 +23,24 @@ public final class IcDictionaries {
 
     private IcDictionaries() {}
 
-    /** Built-in dictionaries, resource names under /assets/intercooler/dict/. Append only. */
-    private static final String[] BUILTIN = {"ttd-hot-v1.zdict"};
+    /**
+     * Built-in dictionaries: resource name under /assets/intercooler/dict/ and
+     * the id region files store for it (CRC32 of the exact bytes).
+     *
+     * <p><b>Append only, never edit or remove an entry.</b> Hot frames written
+     * with a dictionary can only be decoded with that exact dictionary, so every
+     * release must keep shipping every dictionary any earlier release wrote. A
+     * retrained dictionary gets a new file name (ttd-hot-v2.zdict, ...) and a new
+     * line at the end; the last line is used for new frames. The pinned id makes
+     * an accidental edit of a dictionary file fail loudly instead of silently
+     * producing frames nothing else can read. IcDictionariesTest pins the
+     * SHA-256 of each file as well.
+     */
+    record Builtin(String resource, int id) {}
+
+    static final Builtin[] BUILTIN = {
+            new Builtin("ttd-hot-v1.zdict", 0x75541109), // Intercooler 1.0.0
+    };
 
     public record Dict(int id, byte[] bytes, boolean builtin) {}
 
@@ -47,18 +63,28 @@ public final class IcDictionaries {
         synchronized (IcDictionaries.class) {
             if (builtinsLoaded) return;
             Dict first = null;
-            for (String name : BUILTIN) {
+            for (Builtin b : BUILTIN) {
+                String name = b.resource();
                 try (InputStream in = IcDictionaries.class.getResourceAsStream("/assets/intercooler/dict/" + name)) {
                     if (in == null) {
-                        IntercoolerRuntime.LOGGER.warn("[Intercooler] Built-in dictionary {} is missing from the jar.", name);
+                        IntercoolerRuntime.LOGGER.error("[Intercooler] Built-in dictionary {} is missing from the jar; "
+                                + "regions that use it cannot be read.", name);
+                        first = null;
                         continue;
                     }
                     byte[] bytes = in.readAllBytes();
-                    Dict d = new Dict(idOf(bytes), bytes, true);
+                    if (idOf(bytes) != b.id()) {
+                        IntercoolerRuntime.LOGGER.error("[Intercooler] Built-in dictionary {} has id {} but {} is pinned; "
+                                + "it will not be used.", name, Integer.toHexString(idOf(bytes)), Integer.toHexString(b.id()));
+                        first = null;
+                        continue;
+                    }
+                    Dict d = new Dict(b.id(), bytes, true);
                     KNOWN.put(d.id(), d);
                     first = d; // the newest built-in (last listed) becomes the default
                 } catch (IOException e) {
-                    IntercoolerRuntime.LOGGER.warn("[Intercooler] Could not read built-in dictionary {}: {}", name, e.toString());
+                    IntercoolerRuntime.LOGGER.error("[Intercooler] Could not read built-in dictionary {}: {}", name, e.toString());
+                    first = null;
                 }
             }
             defaultDict = first;

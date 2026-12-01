@@ -660,12 +660,7 @@ public final class IdleRecompressor {
             if (guard.generation() != generationAtRead || isRegionUnstable(path)) {
                 return new RecompressResult(RecompressOutcome.UNSTABLE_SKIPPED, 0L);
             }
-            Files.write(wip, out);
-            try {
-                Files.move(wip, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(wip, path, StandardCopyOption.REPLACE_EXISTING);
-            }
+            AtomicFiles.replace(wip, path, out, 0, out.length);
             guard.bump();
         } finally {
             guard.lock.unlock();
@@ -839,15 +834,7 @@ public final class IdleRecompressor {
         // Atomic rename. Use .recompress.wip so startup recovery ignores/deletes it
         // rather than treating it as a live .linear.wip to promote.
         Path wip = dst.resolveSibling(dst.getFileName() + ".recompress.wip");
-        try (java.io.OutputStream os = Files.newOutputStream(wip)) {
-            os.write(out, 0, 32 + newLen + 8);
-        }
-        try {
-            Files.move(wip, dst,
-                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(wip, dst, StandardCopyOption.REPLACE_EXISTING);
-        }
+        AtomicFiles.replace(wip, dst, out, 0, 32 + newLen + 8);
 
         return new RecompressResult(RecompressOutcome.UPGRADED, compBodyLen - (long) newLen);
     }

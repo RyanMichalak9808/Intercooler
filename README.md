@@ -41,6 +41,20 @@ the background on both dedicated and integrated servers. The only time the serve
 Intercooler is a vanilla blocking save (`/save-all flush` and shutdown), and that wait is spread
 over all CPU cores.
 
+### Crash safety
+
+Every region write (hot saves, cold swaps, backups) goes to a temporary file, is flushed to disk
+with `FileChannel.force(true)`, and then replaces the old file with an atomic rename, after which
+the folder is synced too. This happens whatever `sync-chunk-writes` is set to. A crash or power
+loss leaves either the old region or the complete new one, never an empty or half-written file.
+
+### Dictionaries
+
+Region files store the id (a CRC32 of the exact bytes) of the dictionary their hot frames use.
+Built-in dictionaries are pinned by id and SHA-256 in the code and tests, and are never edited or
+removed: a retrained dictionary ships as a new file next to the old ones, so files written by any
+older version still decode. A dictionary that is not built in is embedded in the region file.
+
 ### Chunky and other pregenerators
 
 Chunky's bursts of saves are safe:
@@ -101,7 +115,7 @@ The commands are the same as LinearReader's, under `/intercooler` (for example `
 
 ## Installing and removing
 
-Download [`intercooler-1.0.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.0/intercooler-1.0.0.jar)
+Download [`intercooler-1.0.1.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.1/intercooler-1.0.1.jar)
 (9 MB, Minecraft 26.3, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums and older builds are in
 [`releases/`](releases/).
 

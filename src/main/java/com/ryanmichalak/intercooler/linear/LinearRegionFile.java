@@ -1115,23 +1115,15 @@ public class LinearRegionFile {
         RegionFileGuard.Entry guard = RegionFileGuard.of(normalizedPath);
         guard.lock.lock();
         try {
-        try (FileOutputStream fos = new FileOutputStream(wip.toFile())) {
-            long writeStartNs = System.nanoTime();
-            fos.write(out, 0, outLen);
-            writeNs = System.nanoTime() - writeStartNs;
-            if (dsync) {
-                long syncStartNs = System.nanoTime();
-                fos.getFD().sync();
-                syncNs = System.nanoTime() - syncStartNs;
-            }
-        }
+        // Always fsync before the rename, whatever sync-chunk-writes says: an
+        // atomic rename of unsynced data can leave a zero-length region after
+        // a power loss. The flush runs off the server thread, so this is cheap.
+        long writeStartNs = System.nanoTime();
+        syncNs = AtomicFiles.writeSynced(wip, out, 0, outLen);
+        writeNs = System.nanoTime() - writeStartNs - syncNs;
 
         long renameStartNs = System.nanoTime();
-        try {
-            Files.move(wip, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(wip, path, StandardCopyOption.REPLACE_EXISTING);
-        }
+        AtomicFiles.commit(wip, path);
         guard.bump();
         renameNs = System.nanoTime() - renameStartNs;
         } finally {

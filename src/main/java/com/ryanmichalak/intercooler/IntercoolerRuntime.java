@@ -838,7 +838,7 @@ public final class IntercoolerRuntime {
                 Path realPath = path.resolveSibling(realName);
                 if (isValidLinearFile(path)) {
                     try {
-                        Files.move(path, realPath, StandardCopyOption.REPLACE_EXISTING);
+                        com.ryanmichalak.intercooler.linear.AtomicFiles.commit(path, realPath);
                         LOGGER.warn("[Intercooler] Recovered .wip file: {} -> {}",
                                 fileName, realName);
                         recovered++;
