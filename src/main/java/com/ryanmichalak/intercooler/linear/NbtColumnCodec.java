@@ -224,18 +224,31 @@ public final class NbtColumnCodec {
             if (r.p != r.end) throw new IOException("trailing bytes in chunk " + i);
         }
 
-        Buf out = new Buf(1 << 20);
-        putInt(out, MAGIC);
-        out.varint(ctx.streams.size());
-        out.varint(ctx.struct.n);
-        out.varint(ctx.names.n);
-        out.varint(ctx.palTable.n);
-        for (Buf b : ctx.streams) out.varint(b.n);
-        out.put(ctx.struct.a, 0, ctx.struct.n);
-        out.put(ctx.names.a, 0, ctx.names.n);
-        out.put(ctx.palTable.a, 0, ctx.palTable.n);
-        for (Buf b : ctx.streams) out.put(b.a, 0, b.n);
-        return Arrays.copyOf(out.a, out.n);
+        // Header first (small), then size the blob exactly once: no doubling buffer and no
+        // final trimming copy, so encoding a tall region never holds 3-4 copies of its streams.
+        Buf head = new Buf(64 + 5 * ctx.streams.size());
+        putInt(head, MAGIC);
+        head.varint(ctx.streams.size());
+        head.varint(ctx.struct.n);
+        head.varint(ctx.names.n);
+        head.varint(ctx.palTable.n);
+        for (Buf b : ctx.streams) head.varint(b.n);
+        long total = (long) head.n + ctx.struct.n + ctx.names.n + ctx.palTable.n;
+        for (Buf b : ctx.streams) total += b.n;
+        if (total > Integer.MAX_VALUE - 16) throw new IOException("column blob too large");
+        byte[] out = new byte[(int) total];
+        int pos = 0;
+        System.arraycopy(head.a, 0, out, pos, head.n); pos += head.n;
+        System.arraycopy(ctx.struct.a, 0, out, pos, ctx.struct.n); pos += ctx.struct.n;
+        ctx.struct.a = null;
+        System.arraycopy(ctx.names.a, 0, out, pos, ctx.names.n); pos += ctx.names.n;
+        System.arraycopy(ctx.palTable.a, 0, out, pos, ctx.palTable.n); pos += ctx.palTable.n;
+        for (Buf b : ctx.streams) {
+            System.arraycopy(b.a, 0, out, pos, b.n);
+            pos += b.n;
+            b.a = null; // let each stream go as soon as it is copied
+        }
+        return out;
     }
 
     private static void putInt(Buf b, int v) {
@@ -559,7 +572,24 @@ public final class NbtColumnCodec {
      * order they were encoded. {@code present[i]} says which slots were encoded.
      */
     public static byte[][] decode(byte[] blob, boolean[] present) throws IOException {
-        Buf in = new Buf(blob, 0, blob.length);
+        byte[][] out = new byte[present.length][];
+        decode(blob, 0, blob.length, present, (i, a, n) -> out[i] = Arrays.copyOf(a, n));
+        return out;
+    }
+
+    /** Receives each decoded chunk. {@code a} is a scratch buffer reused for the next chunk. */
+    @FunctionalInterface
+    public interface ChunkSink {
+        void accept(int index, byte[] a, int n) throws IOException;
+    }
+
+    /**
+     * Streaming decode of the column blob in {@code blob[off, off+len)}: chunks are handed
+     * to {@code sink} one at a time instead of being collected, so verifying or unpacking a
+     * tall region never needs a second full copy of it.
+     */
+    public static void decode(byte[] blob, int off, int len, boolean[] present, ChunkSink sink) throws IOException {
+        Buf in = slice(blob, off, len);
         int magic = (in.get() << 24) | (in.get() << 16) | (in.get() << 8) | in.get();
         if (magic != MAGIC) throw new IOException("bad column blob magic");
         int streamCount = in.readVarint();
@@ -570,6 +600,7 @@ public final class NbtColumnCodec {
         int[] lens = new int[streamCount];
         for (int i = 0; i < streamCount; i++) lens[i] = in.readVarint();
         int pos = in.p;
+        int end = off + len;
         Ctx ctx = new Ctx();
         Buf struct = slice(blob, pos, structLen); pos += structLen;
         Buf names = slice(blob, pos, namesLen); pos += namesLen;
@@ -579,10 +610,9 @@ public final class NbtColumnCodec {
             ctx.decodeStreams[i] = slice(blob, pos, lens[i]);
             pos += lens[i];
         }
-        if (pos != blob.length) throw new IOException("column blob length mismatch");
+        if (pos != end) throw new IOException("column blob length mismatch");
 
         Dec d = new Dec(ctx, struct, names, pal);
-        byte[][] out = new byte[present.length][];
         Buf chunk = new Buf(1 << 18);
         for (int i = 0; i < present.length; i++) {
             if (!present[i]) continue;
@@ -593,10 +623,9 @@ public final class NbtColumnCodec {
                 d.name(chunk, false);
                 d.payload(chunk, rootType, ctx.root, 0, null);
             }
-            out[i] = Arrays.copyOf(chunk.a, chunk.n);
+            sink.accept(i, chunk.a, chunk.n);
         }
         if (struct.p != struct.n) throw new IOException("unused structure bytes");
-        return out;
     }
 
     private static Buf slice(byte[] a, int off, int len) throws IOException {

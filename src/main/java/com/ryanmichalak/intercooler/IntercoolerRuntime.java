@@ -613,6 +613,9 @@ public final class IntercoolerRuntime {
         }
     }
 
+    private static final long EMERGENCY_FLUSH_COOLDOWN_NS = 30_000_000_000L;
+    private long lastEmergencyFlushNs = Long.MIN_VALUE / 2;
+
     public void onServerTick() {
         if (flushExecutor == null || flushExecutor.isShutdown()) return;
 
@@ -625,9 +628,13 @@ public final class IntercoolerRuntime {
             CpuLoadSampler.tick();
             maybeLogPregenHealth(nowNs);
 
-            Runtime jvmRuntime = Runtime.getRuntime();
-            long heapHeadroom = jvmRuntime.maxMemory() - (jvmRuntime.totalMemory() - jvmRuntime.freeMemory());
-            if (StoragePolicyManager.isCriticalMemoryPressure(heapHeadroom)) {
+            // Retained heap (old gen + survivors), not raw used heap: young garbage made the
+            // raw number dip below the threshold every couple of seconds on a healthy heap,
+            // re-flushing the same regions over and over. Also at most one emergency round
+            // every 30 s, since each round only helps once its flushes have finished.
+            long heapHeadroom = HeapGauge.headroom();
+            if (StoragePolicyManager.isCriticalMemoryPressure(heapHeadroom)
+                    && nowNs - lastEmergencyFlushNs >= EMERGENCY_FLUSH_COOLDOWN_NS) {
                 List<LinearRegionFile> emergencyCandidates = new ArrayList<>();
                 for (LinearRegionFile region : LinearRegionFile.ALL_OPEN) {
                     if (region.isDirty() && !region.isFlushing() && !queuedRegions.contains(region)) {
@@ -646,6 +653,7 @@ public final class IntercoolerRuntime {
                         }
                     }
                     if (queuedNow > 0) {
+                        lastEmergencyFlushNs = nowNs;
                         LOGGER.warn("[Intercooler] Critical memory pressure detected ({}MB heap headroom) - "
                                         + "force-flushing {} of the largest dirty region(s) immediately, "
                                         + "bypassing normal throttling.",

@@ -24,7 +24,11 @@ as is, so a save is cheap even for a region that has been loaded for hours.
 `/intercooler afk-compress zstd start`, whole regions are rewritten on 1 to 2 low-priority
 threads. Chunk NBT is split into columns (block palettes, packed block data unpacked to bytes,
 light nibbles, heightmaps, entity fields and so on), palettes are shared across the region, and
-the result is compressed with zstd 22. The transform is byte-exact and every cold region is
+the result is compressed with zstd 19 (window capped at 8 MB, so a cold thread uses about
+200 MB of native memory instead of about 1 GB at level 22). Very tall regions, such as Terrain
+Diffusion at large scales, are packed in parts of at most 64 MB of chunk data, so packing or loading
+one never needs more than a few hundred MB of heap. A region is skipped for that run, not forced,
+when the heap does not have room for it. The transform is byte-exact and every cold region is
 decoded and compared before it replaces the hot file. If a cold chunk is later changed, only that
 chunk turns into a hot frame. The rest of the cold segment is carried over untouched until more
 than half of it is outdated.
@@ -63,7 +67,7 @@ how many renames were retried, recovered and failed.
   figure needs those counters and shows `n/a` without them (`lodctr /R` in an admin prompt
   rebuilds them).
 - Tiers: how many region files are hot (fast zstd frames), mixed (a cold segment plus chunks
-  changed since) or cold (zstd 22), their sizes, the share of chunks that are cold, which levels
+  changed since) or cold (zstd 19), their sizes, the share of chunks that are cold, which levels
   the hot frames use, and an estimate of what cold recompression would still save. Only file
   headers are read, in the background; the numbers are at most a minute old.
 
@@ -127,7 +131,9 @@ and generation MSPT was the same as Anvil (P99 13.7 ms vs 20.9 ms). Reloading th
 |------------------------|---------|-------------------------------------------------------|
 | `compressionLevel`     | 7       | zstd level for hot frames                             |
 | `hotDictionary`        | true    | use the built-in dictionary for hot frames            |
-| `coldCompressionLevel` | 22      | zstd level for the cold tier                          |
+| `coldCompressionLevel` | 19      | zstd level for the cold tier                          |
+| `coldWindowLog`        | 23      | cold match window as a power of two (23 = 8 MB), 0 = zstd's choice |
+| `coldSegmentMaxMB`     | 64      | most chunk data packed together in one cold part      |
 | `coldStripLight`       | false   | drop stored light from cold regions                   |
 | `coldThreads`          | 1       | cold recompression threads (1–2), low priority        |
 

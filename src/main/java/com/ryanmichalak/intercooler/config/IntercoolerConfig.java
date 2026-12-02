@@ -45,7 +45,9 @@ public final class IntercoolerConfig {
     private static volatile String  idleRecompressAlgorithm    = ZSTD;
     private static volatile boolean backupOnConvert = true;
     private static volatile boolean hotDictionaryEnabled = true;
-    private static volatile int     coldCompressionLevel = 22;
+    private static volatile int     coldCompressionLevel = 19;
+    private static volatile int     coldWindowLog = 23;
+    private static volatile int     coldSegmentMaxMB = 64;
     private static volatile boolean coldStripLight = false;
     private static volatile int     coldThreads = 1;
 
@@ -81,6 +83,8 @@ public final class IntercoolerConfig {
     public static int     getColdCompressionLevel()       { return coldCompressionLevel; }
     public static boolean isColdStripLight()              { return coldStripLight; }
     public static int     getColdThreads()                { return coldThreads; }
+    public static int     getColdWindowLog()              { return coldWindowLog; }
+    public static int     getColdSegmentMaxMB()           { return coldSegmentMaxMB; }
 
 
     // -------------------------------------------------------------------------
@@ -141,6 +145,12 @@ public final class IntercoolerConfig {
         IntercoolerConfig.coldCompressionLevel = Math.max(1, Math.min(22, coldCompressionLevel));
         IntercoolerConfig.coldStripLight = coldStripLight;
         IntercoolerConfig.coldThreads = Math.max(1, Math.min(2, coldThreads));
+    }
+
+    /** Cold-tier memory limits (window cap and part size). */
+    public static void setColdLimits(int coldWindowLog, int coldSegmentMaxMB) {
+        IntercoolerConfig.coldWindowLog = coldWindowLog == 0 ? 0 : Math.max(20, Math.min(27, coldWindowLog));
+        IntercoolerConfig.coldSegmentMaxMB = Math.max(8, Math.min(512, coldSegmentMaxMB));
     }
 
     /** Pushed separately from update() so existing update(...) callers stay unchanged. */

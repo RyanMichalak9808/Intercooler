@@ -1,5 +1,6 @@
 package com.ryanmichalak.intercooler.linear;
 
+import com.ryanmichalak.intercooler.HeapGauge;
 import com.ryanmichalak.intercooler.IntercoolerRuntime;
 import com.ryanmichalak.intercooler.IntercoolerStats;
 import com.ryanmichalak.intercooler.StoragePolicyManager;
@@ -129,6 +130,10 @@ public final class IdleRecompressor {
     private static final AtomicInteger FILES_NO_SIZE_GAIN = new AtomicInteger(0);
     private static final AtomicInteger FILES_FAILED = new AtomicInteger(0);
     private static final AtomicInteger LOW_RAM_PAUSES = new AtomicInteger(0);
+    private static final AtomicInteger LOW_MEMORY_SKIPS = new AtomicInteger(0);
+    /** Set when a cold job ran out of memory; the run stops and auto runs wait a while. */
+    private static volatile long outOfMemoryBackoffUntilMs = 0L;
+    private static final long OOM_BACKOFF_MS = 30L * 60L * 1_000L;
     private static final AtomicLong    BYTES_SAVED        = new AtomicLong(0);
     private static final AtomicLong    LAST_DECISION_LOG_MS = new AtomicLong(0L);
     private static volatile long       lastDecisionAtMs = 0L;
@@ -144,7 +149,8 @@ public final class IdleRecompressor {
         UPGRADED,
         ALREADY_OPTIMAL,
         UNSTABLE_SKIPPED,
-        NO_SIZE_GAIN
+        NO_SIZE_GAIN,
+        LOW_MEMORY_SKIPPED
     }
 
     record RecompressResult(RecompressOutcome outcome, long bytesSaved) {}
@@ -201,6 +207,7 @@ public final class IdleRecompressor {
                 if (!IntercoolerConfig.isAutoRecompressEnabled()) continue;
                 if (RUNNING.get()) continue;
                 long idleMs = System.currentTimeMillis() - LAST_IO_MS.get();
+                if (System.currentTimeMillis() < outOfMemoryBackoffUntilMs) continue;
                 if (idleMs >= idleThresholdMs() && StoragePolicyManager.maintenanceBudgetFiles() > 0) {
                     IntercoolerRuntime.LOGGER.info(
                             "[Intercooler] Server idle for {} min - starting background recompression.",
@@ -299,6 +306,7 @@ public final class IdleRecompressor {
         FILES_NO_SIZE_GAIN.set(0);
         FILES_FAILED.set(0);
         LOW_RAM_PAUSES.set(0);
+        LOW_MEMORY_SKIPS.set(0);
         BYTES_SAVED.set(0);
         LAST_DECISION_LOG_MS.set(0L);
         lastDecisionAtMs = 0L;
@@ -327,6 +335,11 @@ public final class IdleRecompressor {
         int failed = FILES_FAILED.get();
         if (failed > 0) {
             msg.append(", ").append(failed).append(" failed");
+        }
+
+        int lowMemSkips = LOW_MEMORY_SKIPS.get();
+        if (lowMemSkips > 0) {
+            msg.append(", ").append(lowMemSkips).append(" skipped for now (not enough free memory)");
         }
 
         int lowRamPauses = LOW_RAM_PAUSES.get();
@@ -437,6 +450,7 @@ public final class IdleRecompressor {
                                 noteDecision("hot region skipped", "file=" + p.getFileName(), false);
                             }
                             case NO_SIZE_GAIN -> FILES_NO_SIZE_GAIN.incrementAndGet();
+                            case LOW_MEMORY_SKIPPED -> LOW_MEMORY_SKIPS.incrementAndGet();
                         }
                     } catch (InterruptedException e) {
                         // awaitHeapHeadroom's Thread.sleep, inside recompressFile, was
@@ -448,6 +462,23 @@ public final class IdleRecompressor {
                         FILES_FAILED.incrementAndGet();
                         IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {}: {}",
                                 p.getFileName(), e.getMessage());
+                    } catch (OutOfMemoryError e) {
+                        // Whatever this job held is unreachable again now. Stop the run so the
+                        // game gets its memory back; the region on disk was never touched.
+                        FILES_FAILED.incrementAndGet();
+                        outOfMemoryBackoffUntilMs = System.currentTimeMillis() + OOM_BACKOFF_MS;
+                        IntercoolerRuntime.LOGGER.error("[Intercooler] Ran out of memory while cold-compressing {} "
+                                + "(heap headroom now {} MB). The file was left as it was. Stopping this run; "
+                                + "automatic runs pause for 30 minutes.", p.getFileName(),
+                                HeapGauge.mb(HeapGauge.headroom()));
+                        IS_MANUAL.set(false);
+                        interruptWorker();
+                    } catch (Throwable t) {
+                        // Anything else (a native zstd error, a malformed chunk) only costs this one
+                        // file: log it with the file name and keep going with the next region.
+                        FILES_FAILED.incrementAndGet();
+                        IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {} and was skipped "
+                                + "(the file was left as it was).", p.getFileName(), t);
                     } finally {
                         RECOMPRESS_SLOTS.release(permits);
                     }
@@ -490,13 +521,45 @@ public final class IdleRecompressor {
     }
 
     private static int availableHeapPercent() {
-        Runtime runtime = Runtime.getRuntime();
-        long maxMemory = runtime.maxMemory();
-        if (maxMemory <= 0L) return 100;
+        return HeapGauge.headroomPercent();
+    }
 
-        long usedMemory = runtime.totalMemory() - runtime.freeMemory();
-        long availableMemory = Math.max(0L, maxMemory - usedMemory);
-        return (int) Math.max(0L, Math.min(100L, (availableMemory * 100L) / maxMemory));
+    /** Raw chunk bytes per cold part: the config cap, lowered on small heaps (max heap / 48, at least 16 MB). */
+    /** Tests only: forces a tiny part size so multi-part segments can be exercised with small regions. */
+    static volatile long testPartBudgetOverride = 0L;
+
+    static long coldPartBudgetBytes() {
+        if (testPartBudgetOverride > 0L) return testPartBudgetOverride;
+        long cfg = IntercoolerConfig.getColdSegmentMaxMB() * 1024L * 1024L;
+        long heapCap = Math.max(16L * 1024L * 1024L, HeapGauge.maxHeap() / 48L);
+        return Math.min(cfg, heapCap);
+    }
+
+    /**
+     * Rough peak heap of packing a region: the body, a light-stripped copy, and about six
+     * times one part (column streams, the joined blob and the compressed output).
+     */
+    static long coldHeapNeed(long bodyBytes, long partBudget) {
+        return bodyBytes * 2L + Math.min(bodyBytes, partBudget) * 6L + 16L * 1024L * 1024L;
+    }
+
+    /** Keeps a quarter of the heap (at least 512 MB) for the game while cold jobs run. */
+    static boolean hasColdHeadroom(long need) {
+        long max = HeapGauge.maxHeap();
+        if (max == Long.MAX_VALUE) return true;
+        long reserve = Math.max(512L * 1024L * 1024L, max / 4L);
+        return HeapGauge.headroom() - reserve >= need;
+    }
+
+    private static final Set<Path> LOW_MEMORY_LOGGED = ConcurrentHashMap.newKeySet();
+
+    private static void noteLowMemorySkip(Path path, long need) {
+        if (LOW_MEMORY_LOGGED.add(path.toAbsolutePath().normalize())) {
+            IntercoolerRuntime.LOGGER.info("[Intercooler] Skipping cold compression of {} for now: it needs about {} MB "
+                            + "of free heap and only {} MB is free (after keeping a quarter of the heap for the game). "
+                            + "It will be tried again on a later run.",
+                    path.getFileName(), HeapGauge.mb(need), HeapGauge.mb(HeapGauge.headroom()));
+        }
     }
 
     private static void awaitHeapHeadroom(Path path) throws InterruptedException {
@@ -617,16 +680,31 @@ public final class IdleRecompressor {
         if (alreadyCold && (encoded.compressionLevel & 0xFF) >= levelByte) {
             return new RecompressResult(RecompressOutcome.ALREADY_OPTIMAL, 0L);
         }
+        long partBudget = coldPartBudgetBytes();
+        // Cheap pre-check before unpacking anything: one part's working set must fit.
+        if (!hasColdHeadroom(coldHeapNeed(partBudget, partBudget) - partBudget)) {
+            noteLowMemorySkip(path, coldHeapNeed(partBudget, partBudget));
+            return new RecompressResult(RecompressOutcome.LOW_MEMORY_SKIPPED, 0L);
+        }
         byte[] body;
         try {
             body = LinearRegionFile.decompressEncodedLinearFile(path, encoded).bytes;
         } catch (IOException e) {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
         }
+        long newestTimestamp = encoded.newestTimestamp;
+        encoded = null; // the compressed copy is no longer needed
         if (isRegionUnstable(path) || guard.generation() != generationAtRead) {
             return new RecompressResult(RecompressOutcome.UNSTABLE_SKIPPED, 0L);
         }
-        IcRegionCodec.ColdResult cold = IcRegionCodec.encodeCold(body, level, IntercoolerConfig.isColdStripLight());
+        long need = coldHeapNeed(body.length, partBudget) - body.length; // the body is already allocated
+        if (!hasColdHeadroom(need)) {
+            noteLowMemorySkip(path, need + body.length);
+            return new RecompressResult(RecompressOutcome.LOW_MEMORY_SKIPPED, 0L);
+        }
+        IcRegionCodec.ColdOptions opts = new IcRegionCodec.ColdOptions(level, IntercoolerConfig.getColdWindowLog(),
+                partBudget, IntercoolerConfig.isColdStripLight());
+        IcRegionCodec.ColdResult cold = IcRegionCodec.encodeCold(body, opts);
         byte[] payload = cold.payload();
         if (alreadyCold && payload.length >= oldLen) {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
@@ -644,7 +722,7 @@ public final class IdleRecompressor {
         ByteBuffer ob = ByteBuffer.wrap(out);
         ob.putLong(LINEAR_SIGNATURE);
         ob.put(IcRegionCodec.IC_VERSION);
-        ob.putLong(encoded.newestTimestamp);
+        ob.putLong(newestTimestamp);
         ob.put((byte) levelByte);
         ob.putShort((short) chunkCount);
         ob.putInt(payload.length);
@@ -783,8 +861,10 @@ public final class IdleRecompressor {
             } else {
                 outBuf = new byte[outCapacity];
             }
-            long written = ZstdSupport.compressStream(outBuf, 32, maxCompLen, body, 0, bodyLen,
-                    targetLevelOrQuality, ULTRA_COMPRESS_SLICE_BYTES);
+            // Fresh context with a capped window, freed right after: a thread-local level-22
+            // context would keep about 1 GB of native memory on the backup thread for good.
+            long written = ZstdSupport.compressStreamBounded(outBuf, 32, maxCompLen, body, 0, bodyLen,
+                    targetLevelOrQuality, IntercoolerConfig.getColdWindowLog(), ULTRA_COMPRESS_SLICE_BYTES);
             if (ZstdSupport.isError(written)) return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
             newLen = (int) written;
             if (src.equals(dst) && newLen >= compBodyLen) {

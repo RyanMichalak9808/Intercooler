@@ -24,10 +24,17 @@ import java.util.BitSet;
  *   u8 location        0 none, 1 in segment, 2 own frame
  *   if != 0: i32 rawLen, i32 timestamp
  *   if == 2: i32 frameLen
- * u8   segmentCodec    0 none, 1 zstd(column blob), 2 zstd(raw concatenation)
+ * u8   segmentCodec    0 none, 1 zstd(column blob), 2 zstd(raw concatenation), 3 multi-part
  *   if != 0: i32 rawLen, i32 segmentLen, segment bytes =
- *            128-byte member bitmap, i32 raw size per member, zstd frame
+ *            128-byte member bitmap, i32 raw size per member, then
+ *              codec 1/2: one zstd frame
+ *              codec 3:   u8 partCount, then per part: u8 codec (1/2), i32 rawLen,
+ *                         i32 partLen, part bytes (bitmap + sizes + frame, as codec 1/2)
  *            (members can be a superset of the chunks still served from it)
+ *            Multi-part segments (1.0.3+) keep each part's working set bounded, so
+ *            very tall regions (Terrain Diffusion scale 6, ~156 sections per chunk)
+ *            never need gigabytes of heap to pack or unpack. A region that fits in
+ *            one part is still written as codec 1/2, readable by 1.0.0-1.0.2.
  * frames, concatenated in chunk order
  * </pre>
  *
@@ -45,7 +52,8 @@ public final class IcRegionCodec {
     static final int INNER_HEADER_SIZE = CHUNKS * 8;
 
     static final int LOC_NONE = 0, LOC_SEGMENT = 1, LOC_FRAME = 2;
-    static final int SEG_NONE = 0, SEG_ZSTD_COLUMN = 1, SEG_ZSTD_RAW = 2;
+    static final int SEG_NONE = 0, SEG_ZSTD_COLUMN = 1, SEG_ZSTD_RAW = 2, SEG_MULTI = 3;
+    static final int MAX_PARTS = 64;
     public static final int TIER_HOT = 0, TIER_COLD = 1;
 
     /** A compressed cold segment carried verbatim between flushes. */
@@ -110,7 +118,6 @@ public final class IcRegionCodec {
             if (INNER_HEADER_SIZE + total > Integer.MAX_VALUE - 16) throw new IOException("region too large");
 
             int segCodec = in.get() & 0xFF;
-            byte[][] segChunks = null;
             if (segCodec != SEG_NONE) {
                 int segRaw = in.getInt();
                 int segLen = in.getInt();
@@ -118,30 +125,38 @@ public final class IcRegionCodec {
                 byte[] seg = new byte[segLen];
                 in.get(seg);
                 d.segment = new Segment(segCodec, seg, segRaw, (flags & 1) != 0);
-                segChunks = decodeSegment(d.segment);
             }
 
             byte[] body = new byte[(int) (INNER_HEADER_SIZE + total)];
             ByteBuffer out = ByteBuffer.wrap(body);
+            int[] at = new int[CHUNKS];
+            int pos = INNER_HEADER_SIZE;
             for (int i = 0; i < CHUNKS; i++) {
                 out.putInt(raw[i]);
                 out.putInt(ts[i]);
+                at[i] = pos;
+                pos += raw[i];
             }
-            int pos = INNER_HEADER_SIZE;
+            if (d.segment != null) {
+                // Unpack straight into the body, one chunk at a time; members that were
+                // superseded by newer hot frames are simply skipped.
+                decodeSegment(d.segment, (i, a, off, n) -> {
+                    if (loc[i] != LOC_SEGMENT) return;
+                    if (n != raw[i]) throw new IOException("segment chunk " + i + " has wrong size");
+                    System.arraycopy(a, off, body, at[i], n);
+                    d.inSegment.set(i);
+                });
+            }
             for (int i = 0; i < CHUNKS; i++) {
                 switch (loc[i]) {
                     case LOC_SEGMENT -> {
-                        if (segChunks == null || segChunks[i] == null || segChunks[i].length != raw[i]) {
-                            throw new IOException("segment chunk " + i + " missing or wrong size");
-                        }
-                        System.arraycopy(segChunks[i], 0, body, pos, raw[i]);
-                        d.inSegment.set(i);
+                        if (!d.inSegment.get(i)) throw new IOException("segment chunk " + i + " missing");
                     }
                     case LOC_FRAME -> {
                         if (frameLen[i] > in.remaining()) throw new IOException("frame truncated");
                         byte[] frame = new byte[frameLen[i]];
                         in.get(frame);
-                        long n = IcDictionaries.decompressFrame(d.dict, body, pos, raw[i], frame, 0, frame.length);
+                        long n = IcDictionaries.decompressFrame(d.dict, body, at[i], raw[i], frame, 0, frame.length);
                         if (ZstdSupport.isError(n) || n != raw[i]) {
                             throw new IOException("frame " + i + " failed to decompress");
                         }
@@ -149,7 +164,6 @@ public final class IcRegionCodec {
                     }
                     default -> { }
                 }
-                pos += raw[i];
             }
             if (in.hasRemaining()) throw new IOException("trailing bytes in Intercooler payload");
             d.body = body;
@@ -161,39 +175,94 @@ public final class IcRegionCodec {
 
     private static final int BITMAP_BYTES = CHUNKS / 8;
 
-    private static byte[][] decodeSegment(Segment seg) throws IOException {
-        byte[] b = seg.bytes();
-        if (b.length < BITMAP_BYTES) throw new IOException("segment too short");
+    /** Receives one unpacked segment member; {@code a} may be reused after the call returns. */
+    @FunctionalInterface
+    interface MemberSink {
+        void accept(int index, byte[] a, int off, int n) throws IOException;
+    }
+
+    /** Unpacks every member of {@code seg} into {@code sink}, one part at a time. */
+    static void decodeSegment(Segment seg, MemberSink sink) throws IOException {
+        decodeSegment(seg.codec(), seg.bytes(), 0, seg.bytes().length, seg.rawLen(), sink, 0);
+    }
+
+    /** Old API kept for tests and tools: every member as its own array. */
+    static byte[][] decodeSegment(Segment seg) throws IOException {
+        byte[][] out = new byte[CHUNKS][];
+        decodeSegment(seg, (i, a, off, n) -> out[i] = Arrays.copyOfRange(a, off, off + n));
+        return out;
+    }
+
+    private static void decodeSegment(int codec, byte[] b, int off, int len, int rawLen, MemberSink sink, int depth)
+            throws IOException {
+        if (len < BITMAP_BYTES) throw new IOException("segment too short");
         boolean[] present = new boolean[CHUNKS];
         int[] raw = new int[CHUNKS];
         int members = 0;
         for (int i = 0; i < CHUNKS; i++) {
-            present[i] = (b[i >>> 3] & (1 << (i & 7))) != 0;
+            present[i] = (b[off + (i >>> 3)] & (1 << (i & 7))) != 0;
             if (present[i]) members++;
         }
         int hdr = BITMAP_BYTES + members * 4;
-        if (b.length <= hdr) throw new IOException("segment too short");
-        ByteBuffer lens = ByteBuffer.wrap(b, BITMAP_BYTES, members * 4);
+        if (len <= hdr) throw new IOException("segment too short");
+        ByteBuffer lens = ByteBuffer.wrap(b, off + BITMAP_BYTES, members * 4);
         for (int i = 0; i < CHUNKS; i++) if (present[i]) raw[i] = lens.getInt();
-        byte[] blob = new byte[seg.rawLen()];
-        long n = ZstdSupport.decompress(blob, 0, blob.length, b, hdr, b.length - hdr);
-        if (ZstdSupport.isError(n) || n != blob.length) throw new IOException("segment failed to decompress");
-        if (seg.codec() == SEG_ZSTD_COLUMN) {
-            return NbtColumnCodec.decode(blob, present);
+
+        if (codec == SEG_MULTI) {
+            if (depth > 0) throw new IOException("nested multi-part segment");
+            ByteBuffer in = ByteBuffer.wrap(b, off + hdr, len - hdr);
+            try {
+                int parts = in.get() & 0xFF;
+                if (parts < 1 || parts > MAX_PARTS) throw new IOException("bad segment part count " + parts);
+                boolean[] seen = new boolean[CHUNKS];
+                for (int p = 0; p < parts; p++) {
+                    int partCodec = in.get() & 0xFF;
+                    int partRaw = in.getInt();
+                    int partLen = in.getInt();
+                    if (partCodec != SEG_ZSTD_COLUMN && partCodec != SEG_ZSTD_RAW) {
+                        throw new IOException("bad segment part codec " + partCodec);
+                    }
+                    if (partLen <= 0 || partLen > in.remaining() || partRaw <= 0) throw new IOException("bad segment part size");
+                    int partOff = in.position();
+                    decodeSegment(partCodec, b, partOff, partLen, partRaw, (i, a, o, n) -> {
+                        if (!present[i] || seen[i] || n != raw[i]) throw new IOException("segment part member " + i + " mismatch");
+                        seen[i] = true;
+                        sink.accept(i, a, o, n);
+                    }, depth + 1);
+                    in.position(partOff + partLen);
+                }
+                if (in.hasRemaining()) throw new IOException("trailing bytes in multi-part segment");
+                for (int i = 0; i < CHUNKS; i++) {
+                    if (present[i] && !seen[i]) throw new IOException("segment member " + i + " missing from parts");
+                }
+            } catch (java.nio.BufferUnderflowException e) {
+                throw new IOException("truncated multi-part segment", e);
+            }
+            return;
         }
-        if (seg.codec() == SEG_ZSTD_RAW) {
-            byte[][] out = new byte[CHUNKS][];
+
+        byte[] blob = new byte[rawLen];
+        long n = ZstdSupport.decompress(blob, 0, blob.length, b, off + hdr, len - hdr);
+        if (ZstdSupport.isError(n) || n != blob.length) throw new IOException("segment failed to decompress");
+        if (codec == SEG_ZSTD_COLUMN) {
+            NbtColumnCodec.decode(blob, 0, blob.length, present, (i, a, cn) -> {
+                if (cn != raw[i]) throw new IOException("segment member " + i + " has wrong size");
+                sink.accept(i, a, 0, cn);
+            });
+            return;
+        }
+        if (codec == SEG_ZSTD_RAW) {
             int pos = 0;
             for (int i = 0; i < CHUNKS; i++) {
                 if (!present[i]) continue;
                 if (pos + raw[i] > blob.length) throw new IOException("raw segment truncated");
-                out[i] = Arrays.copyOfRange(blob, pos, pos + raw[i]);
+                sink.accept(i, blob, pos, raw[i]);
                 pos += raw[i];
             }
             if (pos != blob.length) throw new IOException("raw segment size mismatch");
-            return out;
+            return;
         }
-        throw new IOException("unknown segment codec " + seg.codec());
+        throw new IOException("unknown segment codec " + codec);
     }
 
     // ---------------------------------------------------------------------
@@ -302,15 +371,34 @@ public final class IcRegionCodec {
     // Cold encode
     // ---------------------------------------------------------------------
 
-    public record ColdResult(byte[] payload, boolean usedColumns, long encodeNs) {}
+    public record ColdResult(byte[] payload, boolean usedColumns, long encodeNs, int parts) {
+        public ColdResult(byte[] payload, boolean usedColumns, long encodeNs) { this(payload, usedColumns, encodeNs, 1); }
+    }
+
+    /** How cold packing may use memory. */
+    public record ColdOptions(int level, int windowLog, long partRawBudget, boolean stripLight) {
+        /** Old behaviour: zstd's own window, everything in one part. */
+        public static ColdOptions unbounded(int level, boolean stripLight) {
+            return new ColdOptions(level, 0, Long.MAX_VALUE, stripLight);
+        }
+    }
+
+    /** Slice fed to zstd per native call, so a level 19-22 job never blocks garbage collection for long. */
+    static final int COLD_SLICE_BYTES = 256 * 1024;
+
+    public static ColdResult encodeCold(byte[] body, int level, boolean stripLight) throws IOException {
+        return encodeCold(body, ColdOptions.unbounded(level, stripLight));
+    }
 
     /**
-     * Deep-compresses a standard linear body into a cold payload: all chunks in
-     * one solid segment (column transform + zstd at {@code level}). The column
-     * transform is verified by a full decode; if it does not round trip, the
-     * segment falls back to plain concatenated chunk bytes.
+     * Deep-compresses a standard linear body into a cold payload. Chunks are packed in
+     * chunk order into parts of at most {@code opts.partRawBudget()} raw bytes (always at
+     * least one chunk per part). Each part is column transformed, verified by a streaming
+     * decode (no second copy of the part is kept) and zstd compressed on a short-lived
+     * context with a capped window. A part whose column transform does not round trip falls
+     * back to plain concatenated chunk bytes.
      */
-    public static ColdResult encodeCold(byte[] body, int level, boolean stripLight) throws IOException {
+    public static ColdResult encodeCold(byte[] body, ColdOptions opts) throws IOException {
         long start = System.nanoTime();
         if (body.length < INNER_HEADER_SIZE) throw new IOException("body too short");
         ByteBuffer hdr = ByteBuffer.wrap(body, 0, INNER_HEADER_SIZE);
@@ -334,7 +422,7 @@ public final class IcRegionCodec {
         if (pos != body.length) throw new IOException("body size mismatch");
 
         boolean stripped = false;
-        if (stripLight) {
+        if (opts.stripLight()) {
             for (int i = 0; i < CHUNKS; i++) {
                 if (!present[i]) continue;
                 byte[] s = NbtLightStripper.strip(arrays[i], offsets[i], sizes[i]);
@@ -347,37 +435,70 @@ public final class IcRegionCodec {
             }
         }
 
-        byte[] blob = null;
-        int codec = SEG_ZSTD_COLUMN;
-        try {
-            blob = NbtColumnCodec.encode(arrays, offsets, sizes);
-            byte[][] back = NbtColumnCodec.decode(blob, present);
-            for (int i = 0; i < CHUNKS; i++) {
-                if (!present[i]) continue;
-                if (back[i] == null || !Arrays.equals(back[i], 0, back[i].length,
-                        arrays[i], offsets[i], offsets[i] + sizes[i])) {
-                    throw new IOException("column round trip mismatch at chunk " + i);
-                }
+        // Group members into parts by raw size.
+        long budget = Math.max(1L, opts.partRawBudget());
+        java.util.List<boolean[]> groups = new java.util.ArrayList<>();
+        boolean[] cur = null;
+        long curRaw = 0;
+        for (int i = 0; i < CHUNKS; i++) {
+            if (!present[i]) continue;
+            if (cur == null || (curRaw > 0 && curRaw + sizes[i] > budget && groups.size() < MAX_PARTS)) {
+                cur = new boolean[CHUNKS];
+                groups.add(cur);
+                curRaw = 0;
             }
-        } catch (IOException | RuntimeException e) {
-            IntercoolerRuntime.LOGGER.debug("[Intercooler] Column transform skipped: {}", e.toString());
-            blob = null;
-        }
-        if (blob == null) {
-            codec = SEG_ZSTD_RAW;
-            ByteArrayOutputStream raw = new ByteArrayOutputStream(body.length);
-            for (int i = 0; i < CHUNKS; i++) {
-                if (present[i]) raw.write(arrays[i], offsets[i], sizes[i]);
-            }
-            blob = raw.toByteArray();
+            cur[i] = true;
+            curRaw += sizes[i];
         }
 
-        int bound = (int) ZstdSupport.compressBound(blob.length);
-        byte[] comp = new byte[bound];
-        long n = ZstdSupport.compressStream(comp, 0, bound, blob, 0, blob.length, level);
-        if (ZstdSupport.isError(n)) throw new IOException("zstd error: " + ZstdSupport.getErrorName(n));
+        boolean allColumns = true;
+        byte[][] partBytes = new byte[groups.size()][];
+        int[] partCodec = new int[groups.size()];
+        int[] partRaw = new int[groups.size()];
+        for (int p = 0; p < groups.size(); p++) {
+            Part part = encodePart(groups.get(p), arrays, offsets, sizes, opts);
+            partBytes[p] = part.bytes;
+            partCodec[p] = part.codec;
+            partRaw[p] = part.rawLen;
+            allColumns &= part.codec == SEG_ZSTD_COLUMN;
+        }
 
-        ByteArrayOutputStream bos = new ByteArrayOutputStream((int) n + 16 * 1024);
+        int segCodec;
+        byte[] segBytes;
+        long segRawTotal;
+        if (groups.size() == 1) {
+            segCodec = partCodec[0];
+            segBytes = partBytes[0];
+            segRawTotal = partRaw[0];
+        } else {
+            segCodec = SEG_MULTI;
+            int members = 0;
+            byte[] bitmap = new byte[BITMAP_BYTES];
+            for (int i = 0; i < CHUNKS; i++) if (present[i]) { bitmap[i >>> 3] |= (byte) (1 << (i & 7)); members++; }
+            long len = BITMAP_BYTES + members * 4L + 1;
+            segRawTotal = 0;
+            for (int p = 0; p < groups.size(); p++) {
+                len += 9L + partBytes[p].length;
+                segRawTotal += partRaw[p];
+            }
+            if (len > Integer.MAX_VALUE - 1024) throw new IOException("cold segment too large");
+            ByteBuffer sb = ByteBuffer.allocate((int) len);
+            sb.put(bitmap);
+            for (int i = 0; i < CHUNKS; i++) if (present[i]) sb.putInt(sizes[i]);
+            sb.put((byte) groups.size());
+            for (int p = 0; p < groups.size(); p++) {
+                sb.put((byte) partCodec[p]);
+                sb.putInt(partRaw[p]);
+                sb.putInt(partBytes[p].length);
+                sb.put(partBytes[p]);
+                partBytes[p] = null;
+            }
+            segBytes = sb.array();
+        }
+        // rawLen is informational for multi-part segments; clamp so it always fits the i32 field.
+        int segRawField = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, segRawTotal));
+
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(segBytes.length + CHUNKS * 9 + 64);
         DataOutputStream out = new DataOutputStream(bos);
         out.writeByte(TIER_COLD);
         out.writeByte(stripped ? 1 : 0);
@@ -388,16 +509,83 @@ public final class IcRegionCodec {
             out.writeInt(sizes[i]);
             out.writeInt(ts[i]);
         }
-        byte[] bitmap = new byte[BITMAP_BYTES];
-        int members = 0;
-        for (int i = 0; i < CHUNKS; i++) if (present[i]) { bitmap[i >>> 3] |= (byte) (1 << (i & 7)); members++; }
-        out.writeByte(codec);
-        out.writeInt(blob.length);
-        out.writeInt(BITMAP_BYTES + members * 4 + (int) n);
-        out.write(bitmap);
-        for (int i = 0; i < CHUNKS; i++) if (present[i]) out.writeInt(sizes[i]);
-        out.write(comp, 0, (int) n);
+        out.writeByte(segCodec);
+        out.writeInt(segRawField);
+        out.writeInt(segBytes.length);
+        out.write(segBytes);
         out.flush();
-        return new ColdResult(bos.toByteArray(), codec == SEG_ZSTD_COLUMN, System.nanoTime() - start);
+        return new ColdResult(bos.toByteArray(), allColumns, System.nanoTime() - start, groups.size());
+    }
+
+    private record Part(int codec, byte[] bytes, int rawLen) {}
+
+    /** Packs the members flagged in {@code members}: bitmap + sizes + one zstd frame. */
+    private static Part encodePart(boolean[] members, byte[][] arrays, int[] offsets, int[] sizes, ColdOptions opts)
+            throws IOException {
+        byte[][] sub = new byte[CHUNKS][];
+        int count = 0;
+        long rawTotal = 0;
+        for (int i = 0; i < CHUNKS; i++) {
+            if (!members[i]) continue;
+            sub[i] = arrays[i];
+            count++;
+            rawTotal += sizes[i];
+        }
+
+        byte[] blob = null;
+        int codec = SEG_ZSTD_COLUMN;
+        try {
+            blob = NbtColumnCodec.encode(sub, offsets, sizes);
+            NbtColumnCodec.decode(blob, 0, blob.length, members, (i, a, n) -> {
+                if (n != sizes[i] || !Arrays.equals(a, 0, n, arrays[i], offsets[i], offsets[i] + sizes[i])) {
+                    throw new IOException("column round trip mismatch at chunk " + i);
+                }
+            });
+        } catch (IOException | RuntimeException e) {
+            IntercoolerRuntime.LOGGER.debug("[Intercooler] Column transform skipped: {}", e.toString());
+            blob = null;
+        }
+        if (blob == null) {
+            if (rawTotal > Integer.MAX_VALUE - 16) throw new IOException("cold part too large");
+            codec = SEG_ZSTD_RAW;
+            blob = new byte[(int) rawTotal];
+            int p = 0;
+            for (int i = 0; i < CHUNKS; i++) {
+                if (!members[i]) continue;
+                System.arraycopy(arrays[i], offsets[i], blob, p, sizes[i]);
+                p += sizes[i];
+            }
+        }
+
+        // Cold data shrinks at least 3-4x, so start with a quarter-size output buffer and
+        // only fall back to the full worst-case bound if the frame did not fit.
+        int hdr = BITMAP_BYTES + count * 4;
+        int bound = (int) ZstdSupport.compressBound(blob.length);
+        int guess = Math.min(bound, blob.length / 4 + 1024 * 1024);
+        byte[] comp = new byte[hdr + guess];
+        long n;
+        try {
+            n = ZstdSupport.compressStreamBounded(comp, hdr, guess, blob, 0, blob.length,
+                    opts.level(), opts.windowLog(), COLD_SLICE_BYTES);
+        } catch (ZstdSupport.DestinationTooSmallException e) {
+            n = -1;
+        }
+        if (n < 0 || ZstdSupport.isError(n)) {
+            comp = null;
+            comp = new byte[hdr + bound];
+            n = ZstdSupport.compressStreamBounded(comp, hdr, bound, blob, 0, blob.length,
+                    opts.level(), opts.windowLog(), COLD_SLICE_BYTES);
+        }
+        if (ZstdSupport.isError(n)) throw new IOException("zstd error: " + ZstdSupport.getErrorName(n));
+        int rawLen = blob.length;
+        blob = null;
+
+        ByteBuffer hb = ByteBuffer.wrap(comp, 0, hdr);
+        byte[] bitmap = new byte[BITMAP_BYTES];
+        for (int i = 0; i < CHUNKS; i++) if (members[i]) bitmap[i >>> 3] |= (byte) (1 << (i & 7));
+        hb.put(bitmap);
+        for (int i = 0; i < CHUNKS; i++) if (members[i]) hb.putInt(sizes[i]);
+        byte[] bytes = comp.length == hdr + n ? comp : Arrays.copyOf(comp, hdr + (int) n);
+        return new Part(codec, bytes, rawLen);
     }
 }

@@ -31,7 +31,7 @@ A fresh Chunky pre-generation of 2,601 chunks took 15.8 MB with Intercooler vers
 
 ### Two-tier compression
 - **Hot tier (while you play):** every chunk is compressed on its own with zstd and a dictionary trained on Terrain Diffusion terrain that ships in the jar. Only chunks that changed are recompressed when a region saves, so saving is cheap even for regions loaded for hours.
-- **Cold tier (when the server is idle):** after 20 idle minutes, or when you run the command, whole regions are rewritten on low-priority background threads. Chunk data is split into columns, block palettes are shared across the region, and the result is compressed at zstd level 22. Every cold region is decoded and checked byte for byte before it replaces the old file.
+- **Cold tier (when the server is idle):** after 20 idle minutes, or when you run the command, whole regions are rewritten on low-priority background threads. Chunk data is split into columns, block palettes are shared across the region, and the result is compressed at zstd level 19 with a capped window, in parts of at most 64 MB so even very tall Terrain Diffusion regions stay light on memory. Every cold region is decoded and checked byte for byte before it replaces the old file.
 - **Optional light stripping:** cold regions can drop stored light data, which Minecraft rebuilds when the chunks next load. This makes cold worlds about 40% smaller again, at the cost of a slightly slower first load.
 
 ### Never on the main thread
@@ -160,7 +160,9 @@ Settings are in `config/intercooler-server.toml`, created on first start. They c
 |---|---|---|
 | `compressionLevel` | `7` | zstd level for chunks saved while playing. |
 | `hotDictionary` | `true` | Use the built-in dictionary for those chunks (smaller files). |
-| `coldCompressionLevel` | `22` | zstd level for idle recompression. |
+| `coldCompressionLevel` | `19` | zstd level for idle recompression. |
+| `coldWindowLog` | `23` | Caps the cold match window (23 = 8 MB) to keep native memory low. |
+| `coldSegmentMaxMB` | `64` | Most chunk data packed together in one cold part. |
 | `coldStripLight` | `false` | Drop stored light from cold regions for about 40% more savings. |
 | `coldThreads` | `1` | Background threads for idle recompression (1 or 2). |
 | `autoRecompressEnabled` | `true` | Recompress automatically when the server is idle. |

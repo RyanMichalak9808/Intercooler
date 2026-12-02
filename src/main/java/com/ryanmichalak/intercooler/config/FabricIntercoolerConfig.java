@@ -17,7 +17,20 @@ public class FabricIntercoolerConfig {
     public boolean hotDictionary = true;
 
     /** Zstd level for cold (idle) recompression of a whole region. */
-    public int coldCompressionLevel = 22;
+    public int coldCompressionLevel = 19;
+
+    /**
+     * Cap on the zstd match window for cold compression, as a power of two (23 = 8 MB).
+     * Bounds native (off-heap) memory: level 22 with zstd's own window used about 1 GB per
+     * worker. 0 lets zstd choose.
+     */
+    public int coldWindowLog = 23;
+
+    /**
+     * Largest amount of chunk data (MB) packed into one cold part. Tall regions are split
+     * into several parts so packing and unpacking never needs gigabytes of heap.
+     */
+    public int coldSegmentMaxMB = 64;
 
     /**
      * Drop stored sky/block light from cold regions. Minecraft relights those
@@ -101,6 +114,8 @@ public class FabricIntercoolerConfig {
         compressionLevel     = clamp(compressionLevel,     1,  22);
         coldCompressionLevel = clamp(coldCompressionLevel, 1,  22);
         coldThreads          = clamp(coldThreads,          1,  2);
+        coldWindowLog        = coldWindowLog == 0 ? 0 : clamp(coldWindowLog, 20, 27);
+        coldSegmentMaxMB     = clamp(coldSegmentMaxMB,     8,  512);
         regionCacheSize      = clamp(regionCacheSize,      8,  1024);
         backupMinChangedChunks = clamp(backupMinChangedChunks, 1, 1024);
         backupMinChangedKb = clamp(backupMinChangedKb, 64, 262144);

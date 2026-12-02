@@ -147,7 +147,17 @@ public final class FabricConfigIO {
                 "Default = true");
         addInt(lines, "coldCompressionLevel", config.coldCompressionLevel,
                 "Zstd level for cold (idle) recompression of whole regions. Range: 1-22.",
-                "Default = 22");
+                "19 is within a few percent of 22 at about a third of the CPU time.",
+                "Default = 19");
+        addInt(lines, "coldWindowLog", config.coldWindowLog,
+                "Caps how far back cold compression looks for repeats, as a power of two",
+                "(23 = 8 MB). Limits native (off-heap) memory, which levels 20-22 otherwise",
+                "push to about 1 GB per thread. Files stay readable by every zstd decoder.",
+                "Range: 20-27, or 0 to let zstd choose. Default = 23");
+        addInt(lines, "coldSegmentMaxMB", config.coldSegmentMaxMB,
+                "Most chunk data (MB) packed together in one cold part. Very tall worlds",
+                "(Terrain Diffusion at large scales) are split into several parts so cold",
+                "packing and loading never needs gigabytes of heap. Range: 8-512. Default = 64");
         addBool(lines, "coldStripLight", config.coldStripLight,
                 "Drop stored light from cold regions; Minecraft relights them on load (light thread).",
                 "Much smaller worlds, slower first load of cold chunks.",
@@ -208,6 +218,8 @@ public final class FabricConfigIO {
                     case "coldCompressionLevel" -> config.coldCompressionLevel = parseInt(key, value, config.coldCompressionLevel);
                     case "coldStripLight" -> config.coldStripLight = parseBoolean(key, value, config.coldStripLight);
                     case "coldThreads" -> config.coldThreads = parseInt(key, value, config.coldThreads);
+                    case "coldWindowLog" -> config.coldWindowLog = parseInt(key, value, config.coldWindowLog);
+                    case "coldSegmentMaxMB" -> config.coldSegmentMaxMB = parseInt(key, value, config.coldSegmentMaxMB);
                     default -> {}
                 }
             }

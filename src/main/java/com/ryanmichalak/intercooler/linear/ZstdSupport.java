@@ -51,6 +51,32 @@ public final class ZstdSupport {
         return bridge().compressStream(dst, dstOff, dstLen, src, srcOff, srcLen, level, sliceBytes);
     }
 
+    /**
+     * Heavy (cold tier / backup) compression with bounded native memory: runs on a fresh
+     * compression context whose match window is capped at {@code 2^windowLog} bytes
+     * (0 = zstd's own choice for the level), and frees that context's native tables as soon
+     * as the call returns. A thread-local context at level 20-22 would otherwise keep
+     * 0.4-1.1 GB of native memory per worker thread alive for the rest of the session.
+     * Output is a normal zstd frame that every decoder reads (windows up to 2^27 are always accepted).
+     */
+    static long compressStreamBounded(byte[] dst, int dstOff, int dstLen, byte[] src, int srcOff, int srcLen,
+                                      int level, int windowLog, int sliceBytes) {
+        return bridge().compressStreamBounded(dst, dstOff, dstLen, src, srcOff, srcLen, level, windowLog, sliceBytes);
+    }
+
+    /** Smallest and largest window logs accepted for cold compression. */
+    static final int MIN_WINDOW_LOG = 20, MAX_WINDOW_LOG = 27;
+
+    /** True if this zstd-jni build lets us cap the window (setWindowLog). */
+    static boolean canCapWindow() {
+        return bridge().compressCtxSetWindowLogHandle != null;
+    }
+
+    /** Thrown when the destination buffer was too small for the compressed frame; callers retry larger. */
+    static final class DestinationTooSmallException extends IllegalStateException {
+        DestinationTooSmallException() { super("[Intercooler] zstd output buffer too small"); }
+    }
+
     static long decompressedSize(byte[] src) {
         return bridge().decompressedSize(src);
     }
@@ -480,6 +506,18 @@ public final class ZstdSupport {
                             compressCtxClass.getMethod("setPledgedSrcSize", long.class))
                     .asType(MethodType.methodType(void.class, Object.class, long.class));
 
+            MethodHandle compressCtxSetWindowLogHandle = null;
+            try {
+                compressCtxSetWindowLogHandle = lookup.unreflect(
+                                compressCtxClass.getMethod("setWindowLog", int.class))
+                        .asType(MethodType.methodType(void.class, Object.class, int.class));
+            } catch (NoSuchMethodException e) {
+                IntercoolerRuntime.LOGGER.warn("[Intercooler] This zstd-jni has no setWindowLog; cold compression "
+                        + "cannot cap its match window and will use more native memory.");
+            }
+            MethodHandle compressCtxCloseHandle = lookup.unreflect(compressCtxClass.getMethod("close"))
+                    .asType(MethodType.methodType(void.class, Object.class));
+
             IntercoolerRuntime.LOGGER.debug("[Intercooler] Loaded embedded zstd-jni from {}.", extractedJar);
             return new Bridge(
                     loader,
@@ -496,7 +534,9 @@ public final class ZstdSupport {
                     endDirectiveEnd,
                     compressCtxSetPledgedSrcSizeHandle,
                     decompressCtxCtorHandle,
-                    decompressCtxDecompressByteArrayHandle
+                    decompressCtxDecompressByteArrayHandle,
+                    compressCtxSetWindowLogHandle,
+                    compressCtxCloseHandle
             );
         } catch (ReflectiveOperationException | IOException e) {
             throw new IllegalStateException("[Intercooler] Failed to initialize embedded zstd-jni runtime.", e);
@@ -544,6 +584,9 @@ public final class ZstdSupport {
         private final MethodHandle compressCtxSetPledgedSrcSizeHandle;
         private final MethodHandle decompressCtxCtorHandle;
         private final MethodHandle decompressCtxDecompressByteArrayHandle;
+        /** Null when the zstd-jni build has no setWindowLog. */
+        final MethodHandle compressCtxSetWindowLogHandle;
+        private final MethodHandle compressCtxCloseHandle;
         private final ThreadLocal<CompressContextState> compressContexts;
         private final ThreadLocal<Object> decompressContexts;
 
@@ -561,7 +604,9 @@ public final class ZstdSupport {
                        Object endDirectiveEnd,
                        MethodHandle compressCtxSetPledgedSrcSizeHandle,
                        MethodHandle decompressCtxCtorHandle,
-                       MethodHandle decompressCtxDecompressByteArrayHandle) {
+                       MethodHandle decompressCtxDecompressByteArrayHandle,
+                       MethodHandle compressCtxSetWindowLogHandle,
+                       MethodHandle compressCtxCloseHandle) {
             this.loader = loader;
             this.compressBoundHandle = compressBoundHandle;
             this.decompressedSizeHandle = decompressedSizeHandle;
@@ -577,6 +622,8 @@ public final class ZstdSupport {
             this.compressCtxSetPledgedSrcSizeHandle = compressCtxSetPledgedSrcSizeHandle;
             this.decompressCtxCtorHandle = decompressCtxCtorHandle;
             this.decompressCtxDecompressByteArrayHandle = decompressCtxDecompressByteArrayHandle;
+            this.compressCtxSetWindowLogHandle = compressCtxSetWindowLogHandle;
+            this.compressCtxCloseHandle = compressCtxCloseHandle;
             this.compressContexts = ThreadLocal.withInitial(this::newCompressContextState);
             this.decompressContexts = ThreadLocal.withInitial(this::newDecompressContext);
         }
@@ -630,6 +677,49 @@ public final class ZstdSupport {
         private long compressStreamNative(byte[] dst, int dstOff, int dstLen, byte[] src, int srcOff, int srcLen, int level, int sliceBytes) {
             CompressContextState state = compressContexts.get();
             state.applyLevel(level);
+            return streamInto(state.context, dst, dstOff, dstLen, src, srcOff, srcLen, sliceBytes);
+        }
+
+        private long compressStreamBounded(byte[] dst, int dstOff, int dstLen, byte[] src, int srcOff, int srcLen,
+                                           int level, int windowLog, int sliceBytes) {
+            Object ctx;
+            try {
+                ctx = compressCtxCtorHandle.invokeExact();
+            } catch (Throwable t) {
+                throw wrap("ZstdCompressCtx constructor", t);
+            }
+            try {
+                try {
+                    compressCtxSetLevelHandle.invokeExact(ctx, level);
+                    if (windowLog > 0 && compressCtxSetWindowLogHandle != null) {
+                        compressCtxSetWindowLogHandle.invokeExact(ctx,
+                                Math.max(MIN_WINDOW_LOG, Math.min(MAX_WINDOW_LOG, windowLog)));
+                    }
+                } catch (Throwable t) {
+                    throw wrap("setLevel/setWindowLog", t);
+                }
+                if (!streamingDisabled) {
+                    try {
+                        return streamInto(ctx, dst, dstOff, dstLen, src, srcOff, srcLen, sliceBytes);
+                    } catch (IllegalStateException e) {
+                        if (!hasLinkageProblem(e)) throw e;
+                        disableStreaming(e);
+                        return compress(dst, dstOff, dstLen, src, srcOff, srcLen,
+                                Math.min(level, FALLBACK_ONE_SHOT_MAX_LEVEL));
+                    }
+                }
+                return compress(dst, dstOff, dstLen, src, srcOff, srcLen, Math.min(level, FALLBACK_ONE_SHOT_MAX_LEVEL));
+            } finally {
+                try {
+                    compressCtxCloseHandle.invokeExact(ctx);
+                } catch (Throwable t) {
+                    IntercoolerRuntime.LOGGER.debug("[Intercooler] Could not free zstd context: {}", t.toString());
+                }
+            }
+        }
+
+        private long streamInto(Object context, byte[] dst, int dstOff, int dstLen, byte[] src, int srcOff, int srcLen,
+                                int sliceBytes) {
             try {
                 Throwable injectedStreamingFailure = testStreamingFailure;
                 if (injectedStreamingFailure != null) throw injectedStreamingFailure;
@@ -640,7 +730,7 @@ public final class ZstdSupport {
                 // Tell zstd the total size up front so the frame header records it, exactly like
                 // one-shot compress() does. Without this, decompressedSize() can't size the
                 // buffer on the read path. Must equal the total bytes fed below.
-                compressCtxSetPledgedSrcSizeHandle.invokeExact(state.context, (long) srcLen);
+                compressCtxSetPledgedSrcSizeHandle.invokeExact(context, (long) srcLen);
 
                 long[] sliceTimingsNs = (IntercoolerStats.isEnabled() && sliceBytes >= STREAM_SLICE_BYTES) ? new long[64] : null;
                 int sliceIndex = 0;
@@ -649,7 +739,8 @@ public final class ZstdSupport {
                     srcBuf.limit(sliceLimit);
                     long sliceStartNs = sliceTimingsNs != null ? System.nanoTime() : 0L;
                     boolean ignoredContinueFlush = (boolean) compressCtxStreamHandle.invokeExact(
-                            state.context, dstBuf, srcBuf, endDirectiveContinue);
+                            context, dstBuf, srcBuf, endDirectiveContinue);
+                    if (!dstBuf.hasRemaining()) throw new DestinationTooSmallException();
                     if (sliceTimingsNs != null && sliceIndex < sliceTimingsNs.length) {
                         sliceTimingsNs[sliceIndex++] = System.nanoTime() - sliceStartNs;
                     }
@@ -661,13 +752,16 @@ public final class ZstdSupport {
 
                 srcBuf.limit(srcBuf.position());
                 boolean flushed = (boolean) compressCtxStreamHandle.invokeExact(
-                        state.context, dstBuf, srcBuf, endDirectiveEnd);
+                        context, dstBuf, srcBuf, endDirectiveEnd);
                 while (!flushed) {
+                    if (!dstBuf.hasRemaining()) throw new DestinationTooSmallException();
                     flushed = (boolean) compressCtxStreamHandle.invokeExact(
-                            state.context, dstBuf, srcBuf, endDirectiveEnd);
+                            context, dstBuf, srcBuf, endDirectiveEnd);
                 }
 
                 return dstBuf.position() - dstOff;
+            } catch (DestinationTooSmallException e) {
+                throw e;
             } catch (Throwable t) {
                 throw wrap("compressByteBufferStream", t);
             }
