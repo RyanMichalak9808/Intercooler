@@ -2,12 +2,16 @@ package com.ryanmichalak.intercooler.command;
 
 import com.ryanmichalak.intercooler.IntercoolerRuntime;
 import com.ryanmichalak.intercooler.IntercoolerStats;
+import com.ryanmichalak.intercooler.CpuLoadSampler;
 import com.ryanmichalak.intercooler.StoragePolicyManager;
 import com.ryanmichalak.intercooler.config.IntercoolerConfig;
 import com.ryanmichalak.intercooler.linear.IdleRecompressor;
 import com.ryanmichalak.intercooler.linear.LinearExporter;
 import com.ryanmichalak.intercooler.linear.LinearRegionFile;
 import com.ryanmichalak.intercooler.linear.CompressionAlgorithm;
+import com.ryanmichalak.intercooler.linear.AtomicFiles;
+import com.ryanmichalak.intercooler.linear.DHPregenMonitor;
+import com.ryanmichalak.intercooler.linear.RegionTierScanner;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.context.CommandContext;
@@ -259,9 +263,60 @@ public final class IntercoolerCommandRegistrar {
                 + "§7  target §f" + fmtSize(policy.residentTargetBytes())
                 + "§7  trims §f" + policy.residentTrimRuns()
                 + "§7  evicted §f" + policy.residentTrimmedRegions()
-                + "§7  freed §f" + fmtSize(policy.residentTrimmedBytes());
+                + "§7  freed §f" + fmtSize(policy.residentTrimmedBytes()) + "\n"
+                + healthRuntimeLines()
+                + healthTierLines(ctx);
         ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
         return 1;
+    }
+
+    /** CPU and rename-retry counters for /intercooler health. */
+    private static String healthRuntimeLines() {
+        CpuLoadSampler.CpuLoad cpu = CpuLoadSampler.sample();
+        Runtime rt = Runtime.getRuntime();
+        long used = rt.totalMemory() - rt.freeMemory();
+        return "§7  CPU: §f" + CpuLoadSampler.CpuLoad.pct(cpu.process()) + "§7 process, §f"
+                + CpuLoadSampler.CpuLoad.pct(cpu.system()) + "§7 system"
+                + "§7  Heap: §f" + fmtSize(used) + "§7 / §f" + fmtSize(rt.maxMemory())
+                + "§7  Pregen: §f" + (DHPregenMonitor.isPregenActive() ? "active" : "no") + "\n"
+                + "§7  Locked renames: retried §f" + AtomicFiles.commitRetries()
+                + "§7  recovered §f" + AtomicFiles.commitsRecovered()
+                + "§7  failed §f" + AtomicFiles.commitsFailed() + "\n";
+    }
+
+    /**
+     * Hot vs cold tier breakdown from the cached header scan. A stale or
+     * missing scan is refreshed in the background; run the command again to
+     * see the new numbers.
+     */
+    private static String healthTierLines(CommandContext<CommandSourceStack> ctx) {
+        Path root = IntercoolerRuntime.getWorldRoot();
+        if (root == null) root = IntercoolerRuntime.resolveWorldRoot(ctx.getSource().getServer());
+        RegionTierScanner.refreshAsync(root, RegionTierScanner.MAX_AGE_MS);
+        RegionTierScanner.Result t = RegionTierScanner.last();
+        if (t == null) {
+            return "§7  Tiers: §escanning region headers, run §f/intercooler health§e again in a few seconds";
+        }
+        long age = System.currentTimeMillis() - t.scannedAtMs();
+        StringBuilder sb = new StringBuilder();
+        sb.append("§6  Tiers §8(").append(t.totalRegions()).append(" region files, ")
+                .append(fmtSize(t.totalBytes())).append(", scanned ").append(fmtDuration(age)).append(" ago")
+                .append(RegionTierScanner.isScanning() ? ", refreshing" : "").append(")\n");
+        sb.append("§7  Hot: §f").append(t.hotRegions()).append("§7 (").append(fmtSize(t.hotBytes())).append(")")
+                .append("§7  Mixed: §f").append(t.mixedRegions()).append("§7 (").append(fmtSize(t.mixedBytes())).append(")")
+                .append("§7  Cold: §f").append(t.coldRegions()).append("§7 (").append(fmtSize(t.coldBytes())).append(")");
+        if (t.legacyRegions() > 0) {
+            sb.append("§7  Legacy: §f").append(t.legacyRegions()).append("§7 (").append(fmtSize(t.legacyBytes())).append(")");
+        }
+        sb.append("\n§7  Chunks: §f").append(t.coldChunks()).append("§7 cold / §f").append(t.hotChunks())
+                .append("§7 hot (§f").append(fmtPercent(t.coldChunkShare())).append("§7 cold)")
+                .append("§7  Hot levels: §f").append(t.hotLevelSummary()).append("\n");
+        sb.append("§7  Est. savings left from cold recompression: §a~").append(fmtSize(t.estimatedSavingsBytes()))
+                .append(t.coldRatioMeasured()
+                        ? "§8 (cold/hot ratio " + String.format(java.util.Locale.ROOT, "%.2f", t.coldToHot()) + " measured on this world)"
+                        : "§8 (benchmark ratio, too little cold data here yet)");
+        if (t.unreadable() > 0) sb.append("\n§e  ").append(t.unreadable()).append(" file(s) could not be read; try /intercooler verify");
+        return sb.toString();
     }
 
     private static int executeHealthDebug(CommandContext<CommandSourceStack> ctx) {

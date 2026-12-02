@@ -48,6 +48,29 @@ with `FileChannel.force(true)`, and then replaces the old file with an atomic re
 the folder is synced too. This happens whatever `sync-chunk-writes` is set to. A crash or power
 loss leaves either the old region or the complete new one, never an empty or half-written file.
 
+On Windows, Defender or the search indexer can hold a region file open for a moment, and the
+rename then fails with `AccessDeniedException`. Intercooler retries that rename up to five times
+(15 to 240 ms apart, under half a second in total) before it reports the save as failed. A failed
+save keeps the region dirty, so it is written again on the next flush. `/intercooler health` shows
+how many renames were retried, recovered and failed.
+
+### Health and diagnostics
+
+`/intercooler health` also shows:
+
+- CPU: this server's process load and the whole system's load. The process figure is measured
+  from CPU time, so it works even where Windows performance counters are broken. The system
+  figure needs those counters and shows `n/a` without them (`lodctr /R` in an admin prompt
+  rebuilds them).
+- Tiers: how many region files are hot (fast zstd frames), mixed (a cold segment plus chunks
+  changed since) or cold (zstd 22), their sizes, the share of chunks that are cold, which levels
+  the hot frames use, and an estimate of what cold recompression would still save. Only file
+  headers are read, in the background; the numbers are at most a minute old.
+
+While Chunky or DH pregen runs, the same figures go to `latest.log` once a minute as
+`[Intercooler] Health (pregen): ...`, plus once more when the pregen ends. Slow-save warnings
+show the CPU load too.
+
 ### Dictionaries
 
 Region files store the id (a CRC32 of the exact bytes) of the dictionary their hot frames use.
@@ -115,7 +138,7 @@ The commands are the same as LinearReader's, under `/intercooler` (for example `
 
 ## Installing and removing
 
-Download [`intercooler-1.0.1.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.1/intercooler-1.0.1.jar)
+Download [`intercooler-1.0.2.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.2/intercooler-1.0.2.jar)
 (9 MB, Minecraft 26.3, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums and older builds are in
 [`releases/`](releases/).
 

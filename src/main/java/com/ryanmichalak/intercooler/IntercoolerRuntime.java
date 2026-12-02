@@ -449,6 +449,9 @@ public final class IntercoolerRuntime {
         if (worst == null) return;
 
         final LinearRegionFile toFlush = worst;
+        // Describe the region before submitting: once the flush starts it
+        // clears the dirty flag, and the log line used to read "dirty=false".
+        final String description = toFlush.toString();
         instance.flushExecutor.submit(() -> {
             try {
                 toFlush.flush(true);
@@ -457,7 +460,7 @@ public final class IntercoolerRuntime {
             }
         });
         LOGGER.warn("[Intercooler] Region cache is full with no clean candidates - "
-                + "priority-flushing {} to relieve memory pressure.", toFlush);
+                + "priority-flushing {} to relieve memory pressure.", description);
     }
 
     private static final LongAdder EVICT_IDLE_FAR = new LongAdder();
@@ -526,6 +529,7 @@ public final class IntercoolerRuntime {
         initExecutor();
         StoragePolicyManager.reset(dedicatedServer);
         worldRoot = resolveWorldRoot(server);
+        CpuLoadSampler.tick();
         IdleRecompressor.startAutoDetector();
 
         migrateLegacyBackups();
@@ -618,6 +622,8 @@ public final class IntercoolerRuntime {
         if (tickCounter % 20 == 0) {
             PlayerProximity.refresh(CURRENT_SERVER);
             long nowNs = System.nanoTime();
+            CpuLoadSampler.tick();
+            maybeLogPregenHealth(nowNs);
 
             Runtime jvmRuntime = Runtime.getRuntime();
             long heapHeadroom = jvmRuntime.maxMemory() - (jvmRuntime.totalMemory() - jvmRuntime.freeMemory());
@@ -754,6 +760,54 @@ public final class IntercoolerRuntime {
                 }
             });
         }
+    }
+
+    /** How often a health snapshot is logged while a pregen runs. */
+    static final long PREGEN_HEALTH_INTERVAL_NS = 60L * 1_000_000_000L;
+    private long lastPregenHealthNs = Long.MIN_VALUE;
+    private boolean pregenWasActive;
+
+    /**
+     * While Chunky or DH pregen runs, logs one health line a minute (and one
+     * when the pregen ends) with CPU, heap, flush queue and the hot/cold tier
+     * breakdown, so a pregen benchmark can be read from latest.log alone.
+     */
+    private void maybeLogPregenHealth(long nowNs) {
+        boolean active = DHPregenMonitor.isPregenActive();
+        boolean ended = pregenWasActive && !active;
+        pregenWasActive = active;
+        if (!active && !ended) return;
+        Path root = worldRoot;
+        if (active) {
+            // Keep the tier numbers at most a minute old during pregen.
+            com.ryanmichalak.intercooler.linear.RegionTierScanner.refreshAsync(root, PREGEN_HEALTH_INTERVAL_NS / 1_000_000L - 5_000L);
+            if (lastPregenHealthNs != Long.MIN_VALUE && nowNs - lastPregenHealthNs < PREGEN_HEALTH_INTERVAL_NS) return;
+        }
+        lastPregenHealthNs = active ? nowNs : Long.MIN_VALUE;
+        LOGGER.info(pregenHealthLine(ended ? "pregen ended" : "pregen"));
+        if (ended) {
+            com.ryanmichalak.intercooler.linear.RegionTierScanner.refreshAsync(root, 0L);
+        }
+    }
+
+    String pregenHealthLine(String label) {
+        StoragePolicyManager.PolicyDebugSnapshot policy = StoragePolicyManager.debugSnapshot();
+        Runtime rt = Runtime.getRuntime();
+        long used = rt.totalMemory() - rt.freeMemory();
+        com.ryanmichalak.intercooler.linear.RegionTierScanner.Result tiers =
+                com.ryanmichalak.intercooler.linear.RegionTierScanner.last();
+        return String.format(java.util.Locale.ROOT,
+                "[Intercooler] Health (%s): cpu=%s heap=%d/%dMB mode=%s level=%d pressure=%d%% "
+                        + "writes=%.1f/s flushLatency=%.0fms queued=%d inFlight=%d openRegions=%d "
+                        + "renameRetries=%d renameFailures=%d %s",
+                label, CpuLoadSampler.sample().describe(),
+                used / (1024 * 1024), rt.maxMemory() / (1024 * 1024),
+                policy.compressionMode(), policy.compressionLevel(),
+                Math.round(policy.pressureScore() * 100.0), policy.chunkWriteRate(), policy.flushLatencyMs(),
+                queuedFlushCount.get(), inFlightFlushCount.get(), LinearRegionFile.ALL_OPEN.size(),
+                com.ryanmichalak.intercooler.linear.AtomicFiles.commitRetries(),
+                com.ryanmichalak.intercooler.linear.AtomicFiles.commitsFailed(),
+                tiers == null ? "tiers: scanning" : tiers.logLine());
     }
 
     private boolean queueRegion(LinearRegionFile region) {

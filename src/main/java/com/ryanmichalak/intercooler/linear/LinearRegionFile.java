@@ -1996,15 +1996,7 @@ public class LinearRegionFile {
             gcNames.append(gcBean.getName());
         }
 
-        String cpuLoad = "n/a";
-        java.lang.management.OperatingSystemMXBean osBean =
-                java.lang.management.ManagementFactory.getOperatingSystemMXBean();
-        if (osBean instanceof com.sun.management.OperatingSystemMXBean sunOsBean) {
-            double load = sunOsBean.getCpuLoad(); // JVM-wide CPU load, 0.0-1.0, negative if unavailable
-            if (load >= 0.0) {
-                cpuLoad = String.format(java.util.Locale.ROOT, "%.0f%%", load * 100.0);
-            }
-        }
+        String cpuLoad = com.ryanmichalak.intercooler.CpuLoadSampler.sample().describe();
 
         int backlog = StoragePolicyManager.debugSnapshot().backlog();
 
