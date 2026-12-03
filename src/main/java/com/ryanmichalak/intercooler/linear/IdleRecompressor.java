@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.*;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -119,6 +120,20 @@ public final class IdleRecompressor {
     private static final AtomicLong    LAST_IO_MS = new AtomicLong(System.currentTimeMillis());
     private static final AtomicBoolean RUNNING    = new AtomicBoolean(false);
     private static final AtomicBoolean IS_MANUAL  = new AtomicBoolean(false);
+    /** Auto run started while players are online: chunk I/O does not stop it. */
+    private static final AtomicBoolean IS_BACKGROUND = new AtomicBoolean(false);
+    /** Chunks within this many chunks of a player stay hot in the current run; -1 packs everything. */
+    private static volatile int runKeepHotRadius = -1;
+    /** Receives the completion summary of a /intercooler cold run (null otherwise). */
+    private static volatile java.util.function.Consumer<String> runReporter = null;
+    private static volatile long lastBackgroundRunEndMs = 0L;
+    /** Minimum gap between two background (players online) runs. */
+    private static final long BACKGROUND_RUN_INTERVAL_MS = 10L * 60L * 1_000L;
+    /** Background runs start only below this tick strain, and stop above BACKGROUND_STOP_TICK_STRAIN. */
+    private static final double BACKGROUND_START_TICK_STRAIN = 0.50D;
+    private static final double BACKGROUND_STOP_TICK_STRAIN = 0.75D;
+    /** Wait before the one retry of regions that were being saved during a /intercooler cold run. */
+    private static final long UNSTABLE_RETRY_DELAY_MS = 15_000L;
     private static volatile Thread     DETECTOR   = null;
     private static volatile Thread     WORKER     = null;
 
@@ -131,6 +146,11 @@ public final class IdleRecompressor {
     private static final AtomicInteger FILES_FAILED = new AtomicInteger(0);
     private static final AtomicInteger LOW_RAM_PAUSES = new AtomicInteger(0);
     private static final AtomicInteger LOW_MEMORY_SKIPS = new AtomicInteger(0);
+    private static final AtomicInteger FILES_NOTHING_TO_DO = new AtomicInteger(0);
+    private static final AtomicInteger FILES_RECENTLY_WRITTEN = new AtomicInteger(0);
+    private static final AtomicLong    CHUNKS_PACKED = new AtomicLong(0);
+    private static final AtomicLong    CHUNKS_KEPT_HOT = new AtomicLong(0);
+    private static final java.util.Queue<Path> UNSTABLE_FILES = new java.util.concurrent.ConcurrentLinkedQueue<>();
     /** Set when a cold job ran out of memory; the run stops and auto runs wait a while. */
     private static volatile long outOfMemoryBackoffUntilMs = 0L;
     private static final long OOM_BACKOFF_MS = 30L * 60L * 1_000L;
@@ -171,7 +191,7 @@ public final class IdleRecompressor {
      */
     public static void notifyIO() {
         long nowMs = System.currentTimeMillis();
-        if (RUNNING.get() && !IS_MANUAL.get()) {
+        if (RUNNING.get() && !IS_MANUAL.get() && !IS_BACKGROUND.get()) {
             LAST_IO_MS.set(nowMs);
             interruptWorker();
             return;
@@ -212,7 +232,15 @@ public final class IdleRecompressor {
                     IntercoolerRuntime.LOGGER.info(
                             "[Intercooler] Server idle for {} min - starting background recompression.",
                             idleMs / 60_000L);
-                    startWorker(false);
+                    runKeepHotRadius = IntercoolerConfig.getColdKeepHotRadius();
+                    runReporter = null;
+                    startWorker(false, false);
+                } else if (shouldStartBackgroundRun()) {
+                    IntercoolerRuntime.LOGGER.info("[Intercooler] Players online - packing quiet regions cold in the "
+                            + "background (chunks within {} of a player stay hot).", IntercoolerConfig.getColdKeepHotRadius());
+                    runKeepHotRadius = IntercoolerConfig.getColdKeepHotRadius();
+                    runReporter = null;
+                    startWorker(false, true);
                 }
             }
             DETECTOR = null;
@@ -235,8 +263,33 @@ public final class IdleRecompressor {
         if (RUNNING.get()) return false;
         MANUAL_ALGORITHM = algorithm;
         MANUAL_DIMENSION_FILTER = dimensionFilter;
-        startWorker(true);
-        return true;
+        runKeepHotRadius = -1;
+        runReporter = null;
+        return startWorker(true, false);
+    }
+
+    /**
+     * /intercooler cold: packs every chunk farther than {@code keepHotRadius} chunks
+     * from all online players into the cold tier, in every dimension. Chunks near a
+     * player stay hot frames in the same file. {@code reporter} gets the summary.
+     */
+    public static boolean startColdPass(int keepHotRadius, Path dimensionFilter,
+                                        java.util.function.Consumer<String> reporter) {
+        if (RUNNING.get()) return false;
+        MANUAL_ALGORITHM = CompressionAlgorithm.Algorithm.ZSTD;
+        MANUAL_DIMENSION_FILTER = dimensionFilter;
+        runKeepHotRadius = Math.max(0, keepHotRadius);
+        runReporter = reporter;
+        return startWorker(true, false);
+    }
+
+    /** Players online, background packing allowed, the game not struggling, and the last run long enough ago. */
+    private static boolean shouldStartBackgroundRun() {
+        if (!IntercoolerConfig.isColdWhilePlaying()) return false;
+        if (!com.ryanmichalak.intercooler.PlayerProximity.anyPlayerOnline()) return false;
+        if (DHPregenMonitor.isPregenActive()) return false;
+        if (System.currentTimeMillis() - lastBackgroundRunEndMs < BACKGROUND_RUN_INTERVAL_MS) return false;
+        return StoragePolicyManager.tickStrain() < BACKGROUND_START_TICK_STRAIN;
     }
 
     public static void stopManual() {
@@ -257,6 +310,12 @@ public final class IdleRecompressor {
 
     public static boolean isRunning()         { return RUNNING.get(); }
     public static boolean isManual()          { return IS_MANUAL.get(); }
+    public static boolean isBackground()      { return IS_BACKGROUND.get(); }
+    public static int     keepHotRadius()     { return runKeepHotRadius; }
+    public static long    chunksPacked()      { return CHUNKS_PACKED.get(); }
+    public static long    chunksKeptHot()     { return CHUNKS_KEPT_HOT.get(); }
+    public static int     filesNothingToDo()  { return FILES_NOTHING_TO_DO.get(); }
+    public static int     filesLowMemorySkipped() { return LOW_MEMORY_SKIPS.get(); }
     public static boolean isAutoEnabled()     { return IntercoolerConfig.isAutoRecompressEnabled(); }
     public static int     filesScanned()      { return FILES_SCANNED.get(); }
     public static int     filesRecompressed() { return FILES_RECOMPRESSED.get(); }
@@ -278,16 +337,19 @@ public final class IdleRecompressor {
     // Worker
     // -------------------------------------------------------------------------
 
-    private static void startWorker(boolean manual) {
-        if (!RUNNING.compareAndSet(false, true)) return;
+    private static boolean startWorker(boolean manual, boolean background) {
+        if (!RUNNING.compareAndSet(false, true)) return false;
         resetStats();
         IS_MANUAL.set(manual);
+        IS_BACKGROUND.set(background);
         Thread t = new Thread(() -> {
             try {
                 doRecompression();
             } finally {
+                if (IS_BACKGROUND.get()) lastBackgroundRunEndMs = System.currentTimeMillis();
                 RUNNING.set(false);
                 IS_MANUAL.set(false);
+                IS_BACKGROUND.set(false);
                 WORKER = null;
                 logCompletion();
             }
@@ -296,6 +358,7 @@ public final class IdleRecompressor {
         t.setPriority(Thread.MIN_PRIORITY + 1);
         WORKER = t;
         t.start();
+        return true;
     }
 
     private static void resetStats() {
@@ -307,6 +370,11 @@ public final class IdleRecompressor {
         FILES_FAILED.set(0);
         LOW_RAM_PAUSES.set(0);
         LOW_MEMORY_SKIPS.set(0);
+        FILES_NOTHING_TO_DO.set(0);
+        FILES_RECENTLY_WRITTEN.set(0);
+        CHUNKS_PACKED.set(0);
+        CHUNKS_KEPT_HOT.set(0);
+        UNSTABLE_FILES.clear();
         BYTES_SAVED.set(0);
         LAST_DECISION_LOG_MS.set(0L);
         lastDecisionAtMs = 0L;
@@ -315,9 +383,12 @@ public final class IdleRecompressor {
     }
 
     private static void logCompletion() {
-        int total = FILES_SCANNED.get();
+        java.util.function.Consumer<String> reporter = runReporter;
+        runReporter = null;
+        int total = FILES_SCANNED.get() + FILES_NOTHING_TO_DO.get();
         if (total == 0) {
             IntercoolerRuntime.LOGGER.info("[Intercooler] Recompression done: no .linear files found.");
+            if (reporter != null) reporter.accept("No .linear region files were found.");
             return;
         }
 
@@ -347,8 +418,28 @@ public final class IdleRecompressor {
             msg.append(", ").append(lowRamPauses).append(" low-RAM pauses");
         }
 
+        int nothing = FILES_NOTHING_TO_DO.get();
+        if (nothing > 0) {
+            msg.append(", ").append(nothing).append(" had nothing left to pack");
+        }
+        int recent = FILES_RECENTLY_WRITTEN.get();
+        if (recent > 0) {
+            msg.append(", ").append(recent).append(" left for later (written recently)");
+        }
+        msg.append(", ").append(CHUNKS_PACKED.get()).append(" chunks packed cold");
+        if (runKeepHotRadius >= 0) {
+            msg.append(", ").append(CHUNKS_KEPT_HOT.get()).append(" kept hot near players (radius ")
+                    .append(runKeepHotRadius).append(")");
+        }
         msg.append(", ").append(BYTES_SAVED.get()).append(" bytes saved.");
         IntercoolerRuntime.LOGGER.info(msg.toString());
+        if (reporter != null) {
+            try {
+                reporter.accept(msg.substring(msg.indexOf(": ") + 2));
+            } catch (RuntimeException ignored) {
+                // The player may have left; the log line above has the result.
+            }
+        }
     }
 
     private static void interruptWorker() {
@@ -367,14 +458,18 @@ public final class IdleRecompressor {
         Path dimensionFilter = manual ? MANUAL_DIMENSION_FILTER : null;
         lastTargetDescription = targetAlgorithm == CompressionAlgorithm.Algorithm.BROTLI
                 ? ("brotli quality " + targetLevelOrQuality)
-                : ("zstd level " + targetLevelOrQuality);
+                : ("zstd level " + IntercoolerConfig.getColdCompressionLevel());
 
         int budgetRemaining = manual ? Integer.MAX_VALUE : StoragePolicyManager.maintenanceBudgetFiles();
-        if (!manual && budgetRemaining <= 0) {
+        if (!manual && !IS_BACKGROUND.get() && budgetRemaining <= 0) {
             noteDecision("maintenance deferred",
                     "budget=0 profile=" + StoragePolicyManager.debugSnapshot().loadProfile(), true);
             return;
         }
+        final boolean background = IS_BACKGROUND.get();
+        final int keepHotRadius = runKeepHotRadius;
+        final int targetColdLevelByte = CompressionAlgorithm.encodeZstd(IntercoolerConfig.getColdCompressionLevel()) & 0xFF;
+        final long quietMs = IntercoolerConfig.getColdRegionQuietMinutes() * 60_000L;
         for (Path folder : KNOWN_FOLDERS) {
             if (Thread.currentThread().isInterrupted()) return;
             if (!Files.isDirectory(folder)) continue;
@@ -398,91 +493,39 @@ public final class IdleRecompressor {
 
             for (Path p : files) {
                 if (Thread.currentThread().isInterrupted()) return;
-                if (!manual && StoragePolicyManager.maintenanceBudgetFiles() <= 0) {
+                if (background && (StoragePolicyManager.tickStrain() >= BACKGROUND_STOP_TICK_STRAIN
+                        || DHPregenMonitor.isPregenActive())) {
+                    noteDecision("background cold pass paused", "the game is busy", true);
+                    return;
+                }
+                // Cheap header check first: files with nothing left to pack cost no budget and no pause.
+                BitSet keepHot = keepHotMaskFor(p, keepHotRadius);
+                if (!needsColdWork(p, keepHot, targetColdLevelByte)) {
+                    FILES_NOTHING_TO_DO.incrementAndGet();
+                    continue;
+                }
+                if (background && quietMs > 0L && StoragePolicyManager.msSinceRegionWrite(p) < quietMs) {
+                    FILES_RECENTLY_WRITTEN.incrementAndGet();
+                    continue;
+                }
+                boolean budgeted = !manual && !background;
+                if (budgeted && StoragePolicyManager.maintenanceBudgetFiles() <= 0) {
                     noteDecision("maintenance budget exhausted",
                             "folder=" + folder.getFileName(), true);
                     return;
                 }
-                if (!manual && StoragePolicyManager.recompressPriority(p) <= 0.0D) {
+                if (budgeted && StoragePolicyManager.recompressPriority(p) <= 0.0D) {
                     noteDecision("no cold recompress candidates",
                             "folder=" + folder.getFileName(), false);
                     break;
                 }
-                if (!manual && budgetRemaining <= 0) {
+                if (budgeted && budgetRemaining <= 0) {
                     noteDecision("maintenance budget exhausted",
                             "folder=" + folder.getFileName(), true);
                     return;
                 }
-                final int permits = permitsPerJob();
-                try {
-                    RECOMPRESS_SLOTS.acquire(permits);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-
-                FILES_SCANNED.incrementAndGet();
-                if (!manual) {
-                    budgetRemaining--;
-                }
-
-                getRecompressExecutor().submit(() -> {
-                    try {
-                        RecompressResult result = recompressFile(p, targetAlgorithm, targetLevelOrQuality);
-                        int encodedTargetLevel = targetAlgorithm == CompressionAlgorithm.Algorithm.BROTLI
-                                ? (CompressionAlgorithm.encodeBrotli(targetLevelOrQuality) & 0xFF)
-                                : (CompressionAlgorithm.encodeZstd(targetLevelOrQuality) & 0xFF);
-                        switch (result.outcome()) {
-                            case UPGRADED -> {
-                                BYTES_SAVED.addAndGet(result.bytesSaved());
-                                FILES_RECOMPRESSED.incrementAndGet();
-                                StoragePolicyManager.recordRegionRecompressed(p, encodedTargetLevel, result.bytesSaved());
-                                IntercoolerRuntime.LOGGER.debug(
-                                        "[Intercooler] Recompressed {} - saved {} bytes.",
-                                        p.getFileName(), result.bytesSaved());
-                            }
-                            case ALREADY_OPTIMAL -> {
-                                FILES_ALREADY_OPTIMAL.incrementAndGet();
-                                StoragePolicyManager.recordRegionRecompressed(p, encodedTargetLevel, 0L);
-                            }
-                            case UNSTABLE_SKIPPED -> {
-                                FILES_UNSTABLE_SKIPPED.incrementAndGet();
-                                noteDecision("hot region skipped", "file=" + p.getFileName(), false);
-                            }
-                            case NO_SIZE_GAIN -> FILES_NO_SIZE_GAIN.incrementAndGet();
-                            case LOW_MEMORY_SKIPPED -> LOW_MEMORY_SKIPS.incrementAndGet();
-                        }
-                    } catch (InterruptedException e) {
-                        // awaitHeapHeadroom's Thread.sleep, inside recompressFile, was
-                        // interrupted (e.g. server shutdown calling shutdownNow() on the
-                        // executor) - restore the flag and stop, same convention every
-                        // other interrupt handler in this file already follows.
-                        Thread.currentThread().interrupt();
-                    } catch (IOException e) {
-                        FILES_FAILED.incrementAndGet();
-                        IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {}: {}",
-                                p.getFileName(), e.getMessage());
-                    } catch (OutOfMemoryError e) {
-                        // Whatever this job held is unreachable again now. Stop the run so the
-                        // game gets its memory back; the region on disk was never touched.
-                        FILES_FAILED.incrementAndGet();
-                        outOfMemoryBackoffUntilMs = System.currentTimeMillis() + OOM_BACKOFF_MS;
-                        IntercoolerRuntime.LOGGER.error("[Intercooler] Ran out of memory while cold-compressing {} "
-                                + "(heap headroom now {} MB). The file was left as it was. Stopping this run; "
-                                + "automatic runs pause for 30 minutes.", p.getFileName(),
-                                HeapGauge.mb(HeapGauge.headroom()));
-                        IS_MANUAL.set(false);
-                        interruptWorker();
-                    } catch (Throwable t) {
-                        // Anything else (a native zstd error, a malformed chunk) only costs this one
-                        // file: log it with the file name and keep going with the next region.
-                        FILES_FAILED.incrementAndGet();
-                        IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {} and was skipped "
-                                + "(the file was left as it was).", p.getFileName(), t);
-                    } finally {
-                        RECOMPRESS_SLOTS.release(permits);
-                    }
-                });
+                if (budgeted) budgetRemaining--;
+                if (!submitFile(p, targetAlgorithm, targetLevelOrQuality, keepHotRadius)) return;
 
                 // Small pause between KICKING OFF files (not between completions) -
                 // keeps disk/CPU ramp-up gentler even with several files now
@@ -502,12 +545,150 @@ public final class IdleRecompressor {
         // interrupted) skip this and may report slightly stale stats, which is fine
         // since those paths mean "stop now", and the counters are cumulative and
         // will read correctly on the next status check regardless.
+        if (!awaitInFlight()) return;
+
+        // A manual run retries, once, the regions that were being saved when it reached them.
+        if (manual && !UNSTABLE_FILES.isEmpty()) {
+            try {
+                Thread.sleep(UNSTABLE_RETRY_DELAY_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            java.util.List<Path> retry = new java.util.ArrayList<>(UNSTABLE_FILES);
+            UNSTABLE_FILES.clear();
+            FILES_UNSTABLE_SKIPPED.set(0);
+            for (Path p : retry) {
+                if (Thread.currentThread().isInterrupted()) return;
+                if (!submitFile(p, targetAlgorithm, targetLevelOrQuality, keepHotRadius)) return;
+            }
+            awaitInFlight();
+        }
+    }
+
+    private static boolean awaitInFlight() {
         try {
             RECOMPRESS_SLOTS.acquire(PARALLEL_RECOMPRESS_SLOTS);
             RECOMPRESS_SLOTS.release(PARALLEL_RECOMPRESS_SLOTS);
+            return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return false;
         }
+    }
+
+    /** Region-local chunks to keep hot for this file, or null (radius off, or no player near it). */
+    static BitSet keepHotMaskFor(Path file, int radius) {
+        if (radius < 0) return null;
+        int[] rc = regionCoords(file);
+        if (rc == null) return null;
+        Path storage = file.toAbsolutePath().normalize().getParent();
+        Path dimensionRoot = storage == null ? null : storage.getParent();
+        return com.ryanmichalak.intercooler.PlayerProximity.keepHotMask(dimensionRoot, rc[0], rc[1], radius);
+    }
+
+    /** Parses r.X.Z.linear; null for any other name. */
+    static int[] regionCoords(Path file) {
+        String[] parts = file.getFileName().toString().split("\\.");
+        if (parts.length != 4 || !parts[0].equals("r")) return null;
+        try {
+            return new int[]{Integer.parseInt(parts[1]), Integer.parseInt(parts[2])};
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
+     * True unless the file is already as cold as this run would make it: every hot
+     * frame sits inside the keep-hot area and any fully cold file is at the target level.
+     * Unreadable headers count as work, so the full path can deal with them.
+     */
+    static boolean needsColdWork(Path file, BitSet keepHot, int targetColdLevelByte) {
+        RegionTierScanner.ChunkTable t;
+        try {
+            t = RegionTierScanner.chunkTable(file);
+        } catch (IOException e) {
+            return true;
+        }
+        if (!t.ic()) return true;
+        BitSet hotOutside = (BitSet) t.hot().clone();
+        if (keepHot != null) hotOutside.andNot(keepHot);
+        if (!hotOutside.isEmpty()) return true;
+        return t.hot().isEmpty() && !t.present().isEmpty()
+                && t.tier() == IcRegionCodec.TIER_COLD && t.levelByte() < targetColdLevelByte;
+    }
+
+    /** Queues one file on the cold workers; false if the run was interrupted while waiting for a slot. */
+    private static boolean submitFile(Path p, CompressionAlgorithm.Algorithm targetAlgorithm,
+                                      int targetLevelOrQuality, int keepHotRadius) {
+        final int permits = permitsPerJob();
+        try {
+            RECOMPRESS_SLOTS.acquire(permits);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        FILES_SCANNED.incrementAndGet();
+        getRecompressExecutor().submit(() -> {
+            try {
+                RecompressResult result = recompressFile(p, targetAlgorithm, targetLevelOrQuality,
+                        keepHotMaskFor(p, keepHotRadius));
+                int encodedTargetLevel = targetAlgorithm == CompressionAlgorithm.Algorithm.BROTLI
+                        ? (CompressionAlgorithm.encodeBrotli(targetLevelOrQuality) & 0xFF)
+                        : (CompressionAlgorithm.encodeZstd(targetLevelOrQuality) & 0xFF);
+                switch (result.outcome()) {
+                    case UPGRADED -> {
+                        BYTES_SAVED.addAndGet(result.bytesSaved());
+                        FILES_RECOMPRESSED.incrementAndGet();
+                        StoragePolicyManager.recordRegionRecompressed(p, encodedTargetLevel, result.bytesSaved());
+                        IntercoolerRuntime.LOGGER.debug(
+                                "[Intercooler] Recompressed {} - saved {} bytes.",
+                                p.getFileName(), result.bytesSaved());
+                    }
+                    case ALREADY_OPTIMAL -> {
+                        FILES_ALREADY_OPTIMAL.incrementAndGet();
+                        StoragePolicyManager.recordRegionRecompressed(p, encodedTargetLevel, 0L);
+                    }
+                    case UNSTABLE_SKIPPED -> {
+                        FILES_UNSTABLE_SKIPPED.incrementAndGet();
+                        UNSTABLE_FILES.add(p);
+                        noteDecision("hot region skipped", "file=" + p.getFileName(), false);
+                    }
+                    case NO_SIZE_GAIN -> FILES_NO_SIZE_GAIN.incrementAndGet();
+                    case LOW_MEMORY_SKIPPED -> LOW_MEMORY_SKIPS.incrementAndGet();
+                }
+            } catch (InterruptedException e) {
+                // awaitHeapHeadroom's Thread.sleep, inside recompressFile, was
+                // interrupted (e.g. server shutdown calling shutdownNow() on the
+                // executor) - restore the flag and stop, same convention every
+                // other interrupt handler in this file already follows.
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                FILES_FAILED.incrementAndGet();
+                IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {}: {}",
+                        p.getFileName(), e.getMessage());
+            } catch (OutOfMemoryError e) {
+                // Whatever this job held is unreachable again now. Stop the run so the
+                // game gets its memory back; the region on disk was never touched.
+                FILES_FAILED.incrementAndGet();
+                outOfMemoryBackoffUntilMs = System.currentTimeMillis() + OOM_BACKOFF_MS;
+                IntercoolerRuntime.LOGGER.error("[Intercooler] Ran out of memory while cold-compressing {} "
+                        + "(heap headroom now {} MB). The file was left as it was. Stopping this run; "
+                        + "automatic runs pause for 30 minutes.", p.getFileName(),
+                        HeapGauge.mb(HeapGauge.headroom()));
+                IS_MANUAL.set(false);
+                interruptWorker();
+            } catch (Throwable t) {
+                // Anything else (a native zstd error, a malformed chunk) only costs this one
+                // file: log it with the file name and keep going with the next region.
+                FILES_FAILED.incrementAndGet();
+                IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {} and was skipped "
+                        + "(the file was left as it was).", p.getFileName(), t);
+            } finally {
+                RECOMPRESS_SLOTS.release(permits);
+            }
+        });
+        return true;
     }
 
     private static boolean isRegionUnstable(Path path) {
@@ -540,7 +721,9 @@ public final class IdleRecompressor {
      * times one part (column streams, the joined blob and the compressed output).
      */
     static long coldHeapNeed(long bodyBytes, long partBudget) {
-        return bodyBytes * 2L + Math.min(bodyBytes, partBudget) * 6L + 16L * 1024L * 1024L;
+        // The second body-sized copy only exists when light is stripped.
+        long bodies = IntercoolerConfig.isColdStripLight() ? 2L : 1L;
+        return bodyBytes * bodies + Math.min(bodyBytes, partBudget) * 6L + 16L * 1024L * 1024L;
     }
 
     /** Keeps a quarter of the heap (at least 512 MB) for the game while cold jobs run. */
@@ -602,6 +785,14 @@ public final class IdleRecompressor {
     static RecompressResult recompressFile(
             Path path, CompressionAlgorithm.Algorithm targetAlgorithm, int targetLevelOrQuality)
             throws IOException, InterruptedException {
+        return recompressFile(path, targetAlgorithm, targetLevelOrQuality, null);
+    }
+
+    /** {@code keepHot}: region-local chunks to leave as hot frames (null = pack every chunk). */
+    static RecompressResult recompressFile(
+            Path path, CompressionAlgorithm.Algorithm targetAlgorithm, int targetLevelOrQuality,
+            BitSet keepHot)
+            throws IOException, InterruptedException {
         if (isRegionUnstable(path)) {
             return new RecompressResult(RecompressOutcome.UNSTABLE_SKIPPED, 0L);
         }
@@ -621,7 +812,7 @@ public final class IdleRecompressor {
         if (header[8] != IcRegionCodec.IC_VERSION || !isColdIcFile(path)) {
             // Legacy .linear files and Intercooler hot files always get the cold treatment.
             awaitHeapHeadroom(path);
-            return recompressFileTo(path, path, targetAlgorithm, targetLevelOrQuality);
+            return recompressToCold(path, IntercoolerConfig.getColdCompressionLevel(), keepHot);
         }
         CompressionAlgorithm.Encoded current;
         try {
@@ -637,7 +828,7 @@ public final class IdleRecompressor {
         awaitHeapHeadroom(path);
 
         // Full recompression needed — now read the whole file.
-        return recompressFileTo(path, path, targetAlgorithm, targetLevelOrQuality);
+        return recompressToCold(path, IntercoolerConfig.getColdCompressionLevel(), keepHot);
     }
 
     static RecompressResult recompressFileTo(
@@ -663,6 +854,15 @@ public final class IdleRecompressor {
      * replaced the file while we were compressing (see {@link RegionFileGuard}).
      */
     static RecompressResult recompressToCold(Path path, int level) throws IOException {
+        return recompressToCold(path, level, null);
+    }
+
+    /**
+     * Cold recompression that leaves the chunks in {@code keepHot} (region-local
+     * indices) as hot frames, so the area around players is not packed only to be
+     * rewritten minutes later. Null packs every chunk, like before 1.0.4.
+     */
+    static RecompressResult recompressToCold(Path path, int level, BitSet keepHot) throws IOException {
         RegionFileGuard.Entry guard = RegionFileGuard.of(path);
         long generationAtRead = guard.generation();
         LinearRegionFile.EncodedLinearFile encoded = LinearRegionFile.readEncodedLinearFile(path);
@@ -702,11 +902,30 @@ public final class IdleRecompressor {
             noteLowMemorySkip(path, need + body.length);
             return new RecompressResult(RecompressOutcome.LOW_MEMORY_SKIPPED, 0L);
         }
+
+        // Which present chunks go cold: all of them, minus the keep-hot area.
+        BitSet present = new BitSet(IcRegionCodec.CHUNKS);
+        ByteBuffer ph = ByteBuffer.wrap(body, 0, IcRegionCodec.INNER_HEADER_SIZE);
+        for (int i = 0; i < IcRegionCodec.CHUNKS; i++) {
+            if (ph.getInt() > 0) present.set(i);
+            ph.getInt();
+        }
+        BitSet coldMask = (BitSet) present.clone();
+        if (keepHot != null) coldMask.andNot(keepHot);
+        if (coldMask.isEmpty()) {
+            return new RecompressResult(RecompressOutcome.ALREADY_OPTIMAL, 0L); // all of it is near a player
+        }
+        boolean partial = coldMask.cardinality() < present.cardinality();
+        int hotLevel = Math.max(1, Math.min(21, IntercoolerConfig.getCompressionLevel()));
+        if (partial) levelByte = CompressionAlgorithm.encodeZstd(hotLevel) & 0xFF;
+
         IcRegionCodec.ColdOptions opts = new IcRegionCodec.ColdOptions(level, IntercoolerConfig.getColdWindowLog(),
                 partBudget, IntercoolerConfig.isColdStripLight());
-        IcRegionCodec.ColdResult cold = IcRegionCodec.encodeCold(body, opts);
+        IcRegionCodec.ColdResult cold = partial
+                ? IcRegionCodec.encodeCold(body, opts, coldMask, IcDictionaries.forNewFrames(), hotLevel)
+                : IcRegionCodec.encodeCold(body, opts);
         byte[] payload = cold.payload();
-        if (alreadyCold && payload.length >= oldLen) {
+        if ((alreadyCold || partial) && payload.length >= oldLen) {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
         }
 
@@ -740,10 +959,15 @@ public final class IdleRecompressor {
             }
             AtomicFiles.replace(wip, path, out, 0, out.length);
             guard.bump();
+            // A clean cached copy of this region still has the old hot layout; drop it so
+            // the next access loads the cold file instead of flushing it hot again.
+            LinearRegionFile.forgetCachedCopyAfterRewrite(path.toAbsolutePath().normalize());
         } finally {
             guard.lock.unlock();
             Files.deleteIfExists(wip);
         }
+        CHUNKS_PACKED.addAndGet(coldMask.cardinality());
+        CHUNKS_KEPT_HOT.addAndGet(present.cardinality() - coldMask.cardinality());
         IntercoolerStats.recordColdRecompress(cold.encodeNs(), body.length, payload.length, cold.usedColumns());
         return new RecompressResult(RecompressOutcome.UPGRADED, oldLen - (long) payload.length);
     }

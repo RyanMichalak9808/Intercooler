@@ -414,6 +414,21 @@ public final class StoragePolicyManager {
         return snapshot.maintenanceDebtScore();
     }
 
+    /** How hard the server tick is struggling, 0 (fine) to 1+ (overloaded). */
+    public static double tickStrain() {
+        return snapshot.tickStrain();
+    }
+
+    /** Milliseconds since this region was last written or flushed; Long.MAX_VALUE if never seen. */
+    public static long msSinceRegionWrite(Path regionPath) {
+        RegionActivity activity = REGION_ACTIVITY.get(normalize(regionPath));
+        if (activity == null) return Long.MAX_VALUE;
+        long nowNs = nowNs();
+        long last = activity.lastWriteOrFlushNs(nowNs);
+        if (last <= 0L) return Long.MAX_VALUE;
+        return Math.max(0L, (nowNs - last) / 1_000_000L);
+    }
+
     public static int maintenanceBudgetFiles() {
         return snapshot.maintenanceBudgetFiles();
     }

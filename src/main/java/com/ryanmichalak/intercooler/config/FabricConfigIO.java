@@ -165,6 +165,16 @@ public final class FabricConfigIO {
         addInt(lines, "coldThreads", config.coldThreads,
                 "Low-priority threads for cold recompression. Range: 1-2.",
                 "Default = 1");
+        addBool(lines, "coldWhilePlaying", config.coldWhilePlaying,
+                "Pack quiet regions into the cold tier in the background while players are online,",
+                "instead of only after the whole server has had no chunk activity for idleThresholdMinutes.",
+                "Chunks within coldKeepHotRadius of a player stay hot. Default = true");
+        addInt(lines, "coldKeepHotRadius", config.coldKeepHotRadius,
+                "Chunks within this many chunks of any online player stay hot when regions are packed",
+                "cold (also the default for /intercooler cold). Range: 0-256. Default = 20");
+        addInt(lines, "coldRegionQuietMinutes", config.coldRegionQuietMinutes,
+                "While players are online, only regions nobody wrote to for this many minutes are packed.",
+                "Range: 0-1440. Default = 10");
 
         try {
             Files.createDirectories(path.getParent());
@@ -220,6 +230,9 @@ public final class FabricConfigIO {
                     case "coldThreads" -> config.coldThreads = parseInt(key, value, config.coldThreads);
                     case "coldWindowLog" -> config.coldWindowLog = parseInt(key, value, config.coldWindowLog);
                     case "coldSegmentMaxMB" -> config.coldSegmentMaxMB = parseInt(key, value, config.coldSegmentMaxMB);
+                    case "coldWhilePlaying" -> config.coldWhilePlaying = parseBoolean(key, value, config.coldWhilePlaying);
+                    case "coldKeepHotRadius" -> config.coldKeepHotRadius = parseInt(key, value, config.coldKeepHotRadius);
+                    case "coldRegionQuietMinutes" -> config.coldRegionQuietMinutes = parseInt(key, value, config.coldRegionQuietMinutes);
                     default -> {}
                 }
             }

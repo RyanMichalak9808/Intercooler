@@ -25,24 +25,40 @@ public final class HeapGauge {
 
     private static final List<MemoryPoolMXBean> RETAINED_POOLS = new ArrayList<>();
     private static final boolean POOLS_OK;
+    /**
+     * True for ZGC and Shenandoah. Their heaps grow lazily and hold garbage until the
+     * next concurrent cycle, so live usage only reads like a real number right after a
+     * collection: use each pool's post-collection usage instead of its current usage.
+     */
+    private static final boolean CONCURRENT_COLLECTOR;
 
     static {
         boolean ok = false;
+        boolean concurrent = false;
         try {
-            boolean sawEden = false;
+            for (java.lang.management.GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+                String n = gc.getName().toLowerCase(Locale.ROOT);
+                if (n.contains("zgc") || n.contains("shenandoah")) concurrent = true;
+            }
+            boolean sawYoung = false;
             for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
                 if (pool.getType() != MemoryType.HEAP || !pool.isValid()) continue;
                 String name = pool.getName().toLowerCase(Locale.ROOT);
-                if (name.contains("eden")) { sawEden = true; continue; }
+                // G1/Parallel/Serial "Eden", generational ZGC "ZGC Young Generation".
+                if (name.contains("eden") || name.contains("young")) { sawYoung = true; continue; }
                 RETAINED_POOLS.add(pool);
             }
-            // Only trust the split for generational collectors that report an eden space.
-            ok = sawEden && !RETAINED_POOLS.isEmpty();
+            // Trust the split for generational collectors (a young space exists), and for
+            // single-generation ZGC/Shenandoah, which report post-collection usage.
+            ok = !RETAINED_POOLS.isEmpty() && (sawYoung || concurrent);
         } catch (Throwable ignored) {
             RETAINED_POOLS.clear();
         }
         POOLS_OK = ok;
+        CONCURRENT_COLLECTOR = concurrent;
     }
+
+    public static boolean isConcurrentCollector() { return CONCURRENT_COLLECTOR; }
 
     public static long maxHeap() {
         long max = Runtime.getRuntime().maxMemory();
@@ -62,7 +78,14 @@ public final class HeapGauge {
         try {
             for (MemoryPoolMXBean pool : RETAINED_POOLS) {
                 MemoryUsage u = pool.getUsage();
-                if (u != null) sum += u.getUsed();
+                if (u == null) continue;
+                long used = u.getUsed();
+                if (CONCURRENT_COLLECTOR) {
+                    // Live data as of the last cycle; current usage is mostly not-yet-collected garbage.
+                    MemoryUsage after = pool.getCollectionUsage();
+                    if (after != null && after.getUsed() > 0L) used = Math.min(used, after.getUsed());
+                }
+                sum += used;
             }
         } catch (Throwable t) {
             return usedRaw();

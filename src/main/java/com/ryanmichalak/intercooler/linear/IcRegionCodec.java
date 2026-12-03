@@ -399,6 +399,19 @@ public final class IcRegionCodec {
      * back to plain concatenated chunk bytes.
      */
     public static ColdResult encodeCold(byte[] body, ColdOptions opts) throws IOException {
+        return encodeCold(body, opts, null, null, 0);
+    }
+
+    /**
+     * Like {@link #encodeCold(byte[], ColdOptions)}, but only the chunks set in
+     * {@code coldOnly} go into the cold segment (null = every present chunk). The
+     * other present chunks stay hot: each is written as its own frame with
+     * {@code frameDict} at {@code frameLevel}, exactly like a hot flush would. A
+     * payload with frames is tagged {@link #TIER_HOT}, so a later full cold pass
+     * still packs it; one without frames is {@link #TIER_COLD}.
+     */
+    public static ColdResult encodeCold(byte[] body, ColdOptions opts, @Nullable BitSet coldOnly,
+                                        @Nullable IcDictionaries.Dict frameDict, int frameLevel) throws IOException {
         long start = System.nanoTime();
         if (body.length < INNER_HEADER_SIZE) throw new IOException("body too short");
         ByteBuffer hdr = ByteBuffer.wrap(body, 0, INNER_HEADER_SIZE);
@@ -421,10 +434,36 @@ public final class IcRegionCodec {
         }
         if (pos != body.length) throw new IOException("body size mismatch");
 
+        // members = chunks packed into the segment; hot = present chunks kept as frames.
+        boolean[] members = new boolean[CHUNKS];
+        boolean[] hot = new boolean[CHUNKS];
+        int memberCount = 0;
+        for (int i = 0; i < CHUNKS; i++) {
+            if (!present[i]) continue;
+            if (coldOnly == null || coldOnly.get(i)) { members[i] = true; memberCount++; }
+            else hot[i] = true;
+        }
+        if (memberCount == 0) throw new IOException("no chunks selected for the cold segment");
+
+        // Hot frames are compressed from the original (never light-stripped) bytes.
+        byte[][] frames = new byte[CHUNKS][];
+        boolean anyFrames = false;
+        byte[] scratch = null;
+        for (int i = 0; i < CHUNKS; i++) {
+            if (!hot[i]) continue;
+            int bound = (int) ZstdSupport.compressBound(sizes[i]);
+            if (scratch == null || scratch.length < bound) scratch = new byte[bound];
+            long n = IcDictionaries.compressFrame(frameDict, frameLevel, scratch, 0, bound, arrays[i], offsets[i], sizes[i]);
+            if (ZstdSupport.isError(n)) throw new IOException("zstd frame error: " + ZstdSupport.getErrorName(n));
+            frames[i] = Arrays.copyOf(scratch, (int) n);
+            anyFrames = true;
+        }
+        scratch = null;
+
         boolean stripped = false;
         if (opts.stripLight()) {
             for (int i = 0; i < CHUNKS; i++) {
-                if (!present[i]) continue;
+                if (!members[i]) continue;
                 byte[] s = NbtLightStripper.strip(arrays[i], offsets[i], sizes[i]);
                 if (s != null) {
                     arrays[i] = s;
@@ -441,7 +480,7 @@ public final class IcRegionCodec {
         boolean[] cur = null;
         long curRaw = 0;
         for (int i = 0; i < CHUNKS; i++) {
-            if (!present[i]) continue;
+            if (!members[i]) continue;
             if (cur == null || (curRaw > 0 && curRaw + sizes[i] > budget && groups.size() < MAX_PARTS)) {
                 cur = new boolean[CHUNKS];
                 groups.add(cur);
@@ -472,10 +511,9 @@ public final class IcRegionCodec {
             segRawTotal = partRaw[0];
         } else {
             segCodec = SEG_MULTI;
-            int members = 0;
             byte[] bitmap = new byte[BITMAP_BYTES];
-            for (int i = 0; i < CHUNKS; i++) if (present[i]) { bitmap[i >>> 3] |= (byte) (1 << (i & 7)); members++; }
-            long len = BITMAP_BYTES + members * 4L + 1;
+            for (int i = 0; i < CHUNKS; i++) if (members[i]) bitmap[i >>> 3] |= (byte) (1 << (i & 7));
+            long len = BITMAP_BYTES + memberCount * 4L + 1;
             segRawTotal = 0;
             for (int p = 0; p < groups.size(); p++) {
                 len += 9L + partBytes[p].length;
@@ -484,7 +522,7 @@ public final class IcRegionCodec {
             if (len > Integer.MAX_VALUE - 1024) throw new IOException("cold segment too large");
             ByteBuffer sb = ByteBuffer.allocate((int) len);
             sb.put(bitmap);
-            for (int i = 0; i < CHUNKS; i++) if (present[i]) sb.putInt(sizes[i]);
+            for (int i = 0; i < CHUNKS; i++) if (members[i]) sb.putInt(sizes[i]);
             sb.put((byte) groups.size());
             for (int p = 0; p < groups.size(); p++) {
                 sb.put((byte) partCodec[p]);
@@ -498,21 +536,28 @@ public final class IcRegionCodec {
         // rawLen is informational for multi-part segments; clamp so it always fits the i32 field.
         int segRawField = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, segRawTotal));
 
-        ByteArrayOutputStream bos = new ByteArrayOutputStream(segBytes.length + CHUNKS * 9 + 64);
+        long frameTotal = 0;
+        for (byte[] f : frames) if (f != null) frameTotal += f.length;
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(
+                (int) Math.min(Integer.MAX_VALUE - 1024, segBytes.length + frameTotal + CHUNKS * 13L + 64));
         DataOutputStream out = new DataOutputStream(bos);
-        out.writeByte(TIER_COLD);
+        out.writeByte(anyFrames ? TIER_HOT : TIER_COLD);
         out.writeByte(stripped ? 1 : 0);
-        writeDict(out, null);
+        writeDict(out, anyFrames ? frameDict : null);
         for (int i = 0; i < CHUNKS; i++) {
             if (!present[i]) { out.writeByte(LOC_NONE); continue; }
-            out.writeByte(LOC_SEGMENT);
+            out.writeByte(members[i] ? LOC_SEGMENT : LOC_FRAME);
             out.writeInt(sizes[i]);
             out.writeInt(ts[i]);
+            if (!members[i]) out.writeInt(frames[i].length);
         }
         out.writeByte(segCodec);
         out.writeInt(segRawField);
         out.writeInt(segBytes.length);
         out.write(segBytes);
+        for (int i = 0; i < CHUNKS; i++) {
+            if (frames[i] != null) out.write(frames[i]);
+        }
         out.flush();
         return new ColdResult(bos.toByteArray(), allColumns, System.nanoTime() - start, groups.size());
     }

@@ -107,6 +107,8 @@ All commands need operator permission (level 2) and start with `/intercooler`.
 | `/intercooler afk-compress zstd start [dimension]` | Starts cold recompression of the whole world now, or one dimension, instead of waiting for the server to go idle. |
 | `/intercooler afk-compress brotli start [dimension]` | The same, using Brotli instead of zstd. |
 | `/intercooler afk-compress stop` | Stops recompression. Finished regions are kept. |
+| `/intercooler cold [radius] [dimension]` | Packs every chunk more than `radius` chunks (default 20) from all online players into the cold tier right now. Chunks near players stay hot. Sends you a summary when done. |
+| `/intercooler cold stop` | Stops a cold pass. Finished regions are kept. |
 | `/intercooler save-all [zstdLevel]` | Immediately saves every region with unsaved changes in one pass, and only reports success when all of them are on disk. With a level from 1 to 22, that save uses that compression level (just this once). |
 
 ### Memory
@@ -165,6 +167,9 @@ Settings are in `config/intercooler-server.toml`, created on first start. They c
 | `coldSegmentMaxMB` | `64` | Most chunk data packed together in one cold part. |
 | `coldStripLight` | `false` | Drop stored light from cold regions for about 40% more savings. |
 | `coldThreads` | `1` | Background threads for idle recompression (1 or 2). |
+| `coldWhilePlaying` | `true` | Pack quiet regions into the cold tier in the background while players are online, instead of only when the server is completely idle. |
+| `coldKeepHotRadius` | `20` | Chunks within this many chunks of a player stay hot when regions are packed (also the default for `/intercooler cold`). |
+| `coldRegionQuietMinutes` | `10` | While players are online, only regions nobody wrote to for this long are packed. |
 | `autoRecompressEnabled` | `true` | Recompress automatically when the server is idle. |
 | `idleThresholdMinutes` | `20` | How long the server must be idle before cold recompression starts. |
 | `regionCacheSize` | `128` | How many regions to keep open in memory. |

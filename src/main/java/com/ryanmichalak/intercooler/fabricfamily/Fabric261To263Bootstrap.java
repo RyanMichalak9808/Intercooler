@@ -64,5 +64,6 @@ public final class Fabric261To263Bootstrap implements LoaderBootstrap {
         IntercoolerConfig.setBackupOnConvert(cfg.backupOnConvert);
         IntercoolerConfig.setTiering(cfg.hotDictionary, cfg.coldCompressionLevel, cfg.coldStripLight, cfg.coldThreads);
         IntercoolerConfig.setColdLimits(cfg.coldWindowLog, cfg.coldSegmentMaxMB);
+        IntercoolerConfig.setColdWhilePlaying(cfg.coldWhilePlaying, cfg.coldKeepHotRadius, cfg.coldRegionQuietMinutes);
     }
 }

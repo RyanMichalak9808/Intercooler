@@ -136,11 +136,20 @@ and generation MSPT was the same as Anvil (P99 13.7 ms vs 20.9 ms). Reloading th
 | `coldSegmentMaxMB`     | 64      | most chunk data packed together in one cold part      |
 | `coldStripLight`       | false   | drop stored light from cold regions                   |
 | `coldThreads`          | 1       | cold recompression threads (1–2), low priority        |
+| `coldWhilePlaying`     | true    | pack quiet regions cold in the background while players are online |
+| `coldKeepHotRadius`    | 20      | chunks within this many chunks of a player stay hot when packing |
+| `coldRegionQuietMinutes` | 10    | while players are online, only regions unwritten this long are packed |
 
 ## Commands
 
 The commands are the same as LinearReader's, under `/intercooler` (for example `/intercooler health`,
 `/intercooler afk-compress zstd start [dimension]`, `/intercooler export-mca start`).
+
+New in 1.0.4: `/intercooler cold [radius] [dimension]` packs every chunk more than `radius` chunks
+(default 20, `coldKeepHotRadius`) from all online players into the cold tier, right now, in every
+dimension or just one. Chunks near a player stay hot in the same file, so the area you are playing in
+is not packed only to be rewritten a minute later. `/intercooler cold stop` stops it; progress shows in
+`/intercooler afk-compress`, and the player who started it gets a summary in chat when it finishes.
 
 ## Installing and removing
 

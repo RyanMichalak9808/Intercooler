@@ -42,6 +42,19 @@ public class FabricIntercoolerConfig {
     /** Low-priority threads for cold recompression (1 or 2). */
     public int coldThreads = 1;
 
+    /**
+     * Pack quiet regions into the cold tier in the background while players are
+     * online, instead of only after the whole server has been idle. Chunks near a
+     * player are left hot.
+     */
+    public boolean coldWhilePlaying = true;
+
+    /** Chunks within this many chunks of a player stay hot during cold packing. */
+    public int coldKeepHotRadius = 20;
+
+    /** While players are online, only regions unwritten for this many minutes are packed. */
+    public int coldRegionQuietMinutes = 10;
+
     /** Region files kept open in the cache. Higher is faster, lower uses less RAM. */
     public int regionCacheSize = 128;
 
@@ -116,6 +129,8 @@ public class FabricIntercoolerConfig {
         coldThreads          = clamp(coldThreads,          1,  2);
         coldWindowLog        = coldWindowLog == 0 ? 0 : clamp(coldWindowLog, 20, 27);
         coldSegmentMaxMB     = clamp(coldSegmentMaxMB,     8,  512);
+        coldKeepHotRadius    = clamp(coldKeepHotRadius,    0,  256);
+        coldRegionQuietMinutes = clamp(coldRegionQuietMinutes, 0, 1440);
         regionCacheSize      = clamp(regionCacheSize,      8,  1024);
         backupMinChangedChunks = clamp(backupMinChangedChunks, 1, 1024);
         backupMinChangedKb = clamp(backupMinChangedKb, 64, 262144);

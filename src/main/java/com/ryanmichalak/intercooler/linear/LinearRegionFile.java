@@ -350,9 +350,27 @@ public class LinearRegionFile {
     }
 
     public long releaseResidentDataIfPossible() {
+        return releaseResidentData(false);
+    }
+
+    /**
+     * Called (under the region's {@link RegionFileGuard} lock) after the cold
+     * recompressor replaced this region's file. A clean cached copy still holds the
+     * old hot frames and no cold segment, so its next flush would quietly turn the
+     * whole region hot again. Dropping it makes the next access load the new file.
+     * Pinned regions are dropped too: they are simply reloaded on their next use.
+     */
+    static void forgetCachedCopyAfterRewrite(Path normalized) {
+        for (LinearRegionFile r : ALL_OPEN) {
+            if (r.normalizedPath.equals(normalized)) r.releaseResidentData(true);
+        }
+    }
+
+    private long releaseResidentData(boolean ignorePin) {
         lock.writeLock().lock();
         try {
-            if (!loaded || dirty || flushing || IntercoolerRuntime.isPinnedNormalized(normalizedPath)) return 0L;
+            if (!loaded || dirty || flushing) return 0L;
+            if (!ignorePin && IntercoolerRuntime.isPinnedNormalized(normalizedPath)) return 0L;
             long freed = residentBytesEstimate();
             resetEncodedState();
             Arrays.fill(chunkData, null);
@@ -411,12 +429,9 @@ public class LinearRegionFile {
         releaseIdleResidentDataProactively(keep);
 
         long nowNs = stateNowNs();
-        Runtime runtime = Runtime.getRuntime();
-        long maxHeap = runtime.maxMemory();
-        long usedHeap = runtime.totalMemory() - runtime.freeMemory();
-        long heapHeadroom = maxHeap > 0L && maxHeap != Long.MAX_VALUE
-                ? Math.max(0L, maxHeap - usedHeap)
-                : Long.MAX_VALUE;
+        // Retained heap, not raw used heap: young garbage (G1) or not-yet-collected garbage
+        // (ZGC/Shenandoah) would otherwise read as pressure and evict regions for nothing.
+        long heapHeadroom = com.ryanmichalak.intercooler.HeapGauge.headroom();
         boolean heapPressure = heapHeadroom < StoragePolicyManager.minHeapHeadroomBytes();
 
         long residentBytes = 0L;

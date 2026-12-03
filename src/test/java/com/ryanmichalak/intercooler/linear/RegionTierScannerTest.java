@@ -104,4 +104,22 @@ class RegionTierScannerTest {
         assertEquals(400L, RegionTierScanner.estimateSavings(1000L, 0.6));
         assertEquals(0L, RegionTierScanner.estimateSavings(1000L, 1.0));
     }
+
+    @Test
+    void rescanReusesUnchangedHeadersAndSeesRewrites() throws IOException {
+        Path region = world.resolve("dimensions/minecraft/overworld/region");
+        Path a = region.resolve("r.0.0.linear");
+        Path b = region.resolve("r.1.0.linear");
+        LinearTestData.writeRegion(a, chunks(40, 1));
+        LinearTestData.writeRegion(b, chunks(30, 1));
+        RegionTierScanner.Result first = RegionTierScanner.scan(world);
+        assertEquals(2, RegionTierScanner.indexSize());
+        assertEquals(0, first.coldChunks());
+        assertEquals(IdleRecompressor.RecompressOutcome.UPGRADED, IdleRecompressor.recompressToCold(b, 19).outcome());
+        RegionTierScanner.Result second = RegionTierScanner.scan(world);
+        assertEquals(30, second.coldChunks(), "a rewritten file is read again");
+        Files.delete(a);
+        RegionTierScanner.scan(world);
+        assertEquals(1, RegionTierScanner.indexSize(), "deleted files leave the index");
+    }
 }

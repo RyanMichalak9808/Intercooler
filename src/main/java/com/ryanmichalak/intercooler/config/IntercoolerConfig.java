@@ -50,6 +50,9 @@ public final class IntercoolerConfig {
     private static volatile int     coldSegmentMaxMB = 64;
     private static volatile boolean coldStripLight = false;
     private static volatile int     coldThreads = 1;
+    private static volatile boolean coldWhilePlaying = true;
+    private static volatile int     coldKeepHotRadius = 20;
+    private static volatile int     coldRegionQuietMinutes = 10;
 
     // -------------------------------------------------------------------------
     // Getters — called everywhere in mod logic
@@ -85,6 +88,9 @@ public final class IntercoolerConfig {
     public static int     getColdThreads()                { return coldThreads; }
     public static int     getColdWindowLog()              { return coldWindowLog; }
     public static int     getColdSegmentMaxMB()           { return coldSegmentMaxMB; }
+    public static boolean isColdWhilePlaying()            { return coldWhilePlaying; }
+    public static int     getColdKeepHotRadius()          { return coldKeepHotRadius; }
+    public static int     getColdRegionQuietMinutes()     { return coldRegionQuietMinutes; }
 
 
     // -------------------------------------------------------------------------
@@ -151,6 +157,13 @@ public final class IntercoolerConfig {
     public static void setColdLimits(int coldWindowLog, int coldSegmentMaxMB) {
         IntercoolerConfig.coldWindowLog = coldWindowLog == 0 ? 0 : Math.max(20, Math.min(27, coldWindowLog));
         IntercoolerConfig.coldSegmentMaxMB = Math.max(8, Math.min(512, coldSegmentMaxMB));
+    }
+
+    /** Background cold packing while players are online (1.0.4). */
+    public static void setColdWhilePlaying(boolean enabled, int keepHotRadius, int regionQuietMinutes) {
+        IntercoolerConfig.coldWhilePlaying = enabled;
+        IntercoolerConfig.coldKeepHotRadius = Math.max(0, Math.min(256, keepHotRadius));
+        IntercoolerConfig.coldRegionQuietMinutes = Math.max(0, Math.min(1440, regionQuietMinutes));
     }
 
     /** Pushed separately from update() so existing update(...) callers stay unchanged. */

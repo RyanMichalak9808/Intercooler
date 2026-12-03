@@ -72,7 +72,18 @@ public final class DHPregenMonitor {
      * Must stay >= 1 - {@code linearGetOrCreate} calls {@code removeLast()}
      * without an isEmpty() guard.
      */
-    private static final int PREGEN_CACHE_SIZE = 8;
+    private static final int PREGEN_CACHE_SIZE = pregenCacheSize(Runtime.getRuntime().maxMemory());
+
+    /**
+     * 1.0.4: one slot per 512 MB of max heap, 8 to 32. Eight slots made Chunky plus
+     * Distant Horizons evict regions they were still writing, so the same region was
+     * flushed and reloaded over and over ("cache full" panic flushes). Memory stays
+     * bounded by the resident-data trimmer, which releases clean regions on its own.
+     */
+    static int pregenCacheSize(long maxHeapBytes) {
+        if (maxHeapBytes <= 0L || maxHeapBytes == Long.MAX_VALUE) return 8;
+        return (int) Math.max(8L, Math.min(32L, maxHeapBytes / (512L * 1024L * 1024L)));
+    }
 
     /**
      * Floor for {@code REGIONS_PER_SAVE_TICK} during pregen.

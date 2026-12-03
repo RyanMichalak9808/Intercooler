@@ -145,10 +145,11 @@ public final class RegionTierScanner {
         int unreadable = 0;
         long hotChunks = 0, coldChunks = 0, hotFrame = 0, hotRaw = 0, seg = 0, segRaw = 0;
         TreeMap<Integer, Integer> levels = new TreeMap<>();
+        java.util.Set<Path> seen = new java.util.HashSet<>();
         for (Path p : files) {
             FileInfo fi;
             try {
-                fi = inspect(p);
+                fi = inspectCached(p, seen);
             } catch (IOException | RuntimeException e) {
                 unreadable++;
                 continue;
@@ -164,6 +165,7 @@ public final class RegionTierScanner {
             segRaw += fi.segmentRawBytes();
             if (fi.hotChunks() > 0 && fi.hotLevel() > 0) levels.merge(fi.hotLevel(), 1, Integer::sum);
         }
+        INDEX.keySet().retainAll(seen);
         boolean measured = segRaw >= MIN_COLD_SAMPLE_RAW && seg > 0 && hotRaw > 0 && hotFrame > 0;
         double coldToHot = FALLBACK_COLD_TO_HOT;
         if (measured) {
@@ -185,6 +187,33 @@ public final class RegionTierScanner {
         if (hotCompressedBytes <= 0L) return 0L;
         return Math.max(0L, Math.round(hotCompressedBytes * (1.0 - coldToHot)));
     }
+
+    /** File size + modification time a cached {@link FileInfo} was read at. */
+    private record Indexed(long size, long modifiedMs, FileInfo info) {}
+
+    /**
+     * Incremental tier index (1.0.4): a file's headers are only read again when its size
+     * or modification time changed. Every region write and cold pass replaces the file
+     * through a rename, which updates both, so unchanged regions cost one stat call per
+     * scan instead of opening the file (277 files every minute during pregen before).
+     */
+    private static final java.util.Map<Path, Indexed> INDEX = new java.util.concurrent.ConcurrentHashMap<>();
+
+    static FileInfo inspectCached(Path p, java.util.Set<Path> seen) throws IOException {
+        Path key = p.toAbsolutePath().normalize();
+        seen.add(key);
+        java.nio.file.attribute.BasicFileAttributes a =
+                Files.readAttributes(p, java.nio.file.attribute.BasicFileAttributes.class);
+        long size = a.size();
+        long mod = a.lastModifiedTime().toMillis();
+        Indexed cached = INDEX.get(key);
+        if (cached != null && cached.size() == size && cached.modifiedMs() == mod) return cached.info();
+        FileInfo fi = inspect(p);
+        INDEX.put(key, new Indexed(size, mod, fi));
+        return fi;
+    }
+
+    static int indexSize() { return INDEX.size(); }
 
     /** Reads one file's headers. */
     static FileInfo inspect(Path file) throws IOException {
@@ -251,6 +280,58 @@ public final class RegionTierScanner {
         }
     }
 
+    /**
+     * Header facts the cold pass needs to decide whether a file still has work:
+     * {@code ic} false means a legacy .linear file; {@code hot} holds the chunks
+     * stored as hot frames; {@code present} every chunk the file holds.
+     */
+    record ChunkTable(boolean ic, int tier, int levelByte, java.util.BitSet hot, java.util.BitSet present) {}
+
+    /** Reads only the 32-byte header and the Intercooler chunk table. */
+    static ChunkTable chunkTable(Path file) throws IOException {
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
+            long size = ch.size();
+            java.util.BitSet hot = new java.util.BitSet(IcRegionCodec.CHUNKS);
+            java.util.BitSet present = new java.util.BitSet(IcRegionCodec.CHUNKS);
+            if (size < 40) return new ChunkTable(false, 0, 0, hot, present);
+            ByteBuffer head = readAt(ch, 0, 32);
+            head.getLong();
+            byte version = head.get();
+            head.getLong();
+            int levelByte = head.get() & 0xFF;
+            if (version != IcRegionCodec.IC_VERSION) return new ChunkTable(false, 0, levelByte, hot, present);
+            long pos = 32;
+            ByteBuffer pre = readAt(ch, pos, 7);
+            int tier = pre.get() & 0xFF;
+            pre.get();
+            pre.getInt();
+            boolean embedded = pre.get() != 0;
+            pos += 7;
+            if (embedded) {
+                int len = readAt(ch, pos, 4).getInt();
+                if (len <= 0 || pos + 4 + len > size) throw new IOException("bad embedded dictionary");
+                pos += 4L + len;
+            }
+            int tableMax = (int) Math.min(IcRegionCodec.CHUNKS * 13L, size - pos);
+            ByteBuffer table = readAt(ch, pos, tableMax);
+            for (int i = 0; i < IcRegionCodec.CHUNKS; i++) {
+                int loc = table.get() & 0xFF;
+                if (loc == IcRegionCodec.LOC_NONE) continue;
+                if (loc > IcRegionCodec.LOC_FRAME) throw new IOException("bad chunk location");
+                table.getInt();
+                table.getInt();
+                present.set(i);
+                if (loc == IcRegionCodec.LOC_FRAME) {
+                    hot.set(i);
+                    table.getInt();
+                }
+            }
+            return new ChunkTable(true, tier, levelByte, hot, present);
+        } catch (java.nio.BufferUnderflowException e) {
+            throw new IOException("truncated header", e);
+        }
+    }
+
     private static ByteBuffer readAt(FileChannel ch, long pos, int len) throws IOException {
         ByteBuffer b = ByteBuffer.allocate(len);
         while (b.hasRemaining()) {
@@ -265,5 +346,5 @@ public final class RegionTierScanner {
         return String.format(Locale.ROOT, "%.1fMB", bytes / (1024.0 * 1024.0));
     }
 
-    static void resetForTest() { last = null; }
+    static void resetForTest() { last = null; INDEX.clear(); }
 }

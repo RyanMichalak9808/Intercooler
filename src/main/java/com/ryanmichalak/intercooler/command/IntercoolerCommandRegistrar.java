@@ -102,6 +102,17 @@ public final class IntercoolerCommandRegistrar {
                                                                 DimensionArgument.getDimension(ctx, "dimension"))))))
                                 .then(Commands.literal("stop")
                                         .executes(IntercoolerCommandRegistrar::executeAfkCompressStop)))
+                        .then(Commands.literal("cold")
+                                .executes(ctx -> executeCold(ctx, IntercoolerConfig.getColdKeepHotRadius(), null))
+                                .then(Commands.literal("stop")
+                                        .executes(IntercoolerCommandRegistrar::executeAfkCompressStop))
+                                .then(Commands.argument("radius", IntegerArgumentType.integer(0, 256))
+                                        .executes(ctx -> executeCold(ctx,
+                                                IntegerArgumentType.getInteger(ctx, "radius"), null))
+                                        .then(Commands.argument("dimension", DimensionArgument.dimension())
+                                                .executes(ctx -> executeCold(ctx,
+                                                        IntegerArgumentType.getInteger(ctx, "radius"),
+                                                        DimensionArgument.getDimension(ctx, "dimension"))))))
                         .then(Commands.literal("pin")
                                 .executes(IntercoolerCommandRegistrar::executePinHere)
                                 .then(Commands.argument("rx", IntegerArgumentType.integer())
@@ -673,13 +684,19 @@ public final class IntercoolerCommandRegistrar {
     private static int executeAfkCompressStatus(CommandContext<CommandSourceStack> ctx) {
         String status;
         if (IdleRecompressor.isRunning()) {
-            String mode = IdleRecompressor.isManual() ? "manual" : "auto";
-            status = "§a[Intercooler] Recompression running (" + mode + ", target: "
+            String mode = IdleRecompressor.isManual() ? "manual"
+                    : IdleRecompressor.isBackground() ? "background, players online" : "auto";
+            String radius = IdleRecompressor.keepHotRadius() >= 0
+                    ? ", keeping " + IdleRecompressor.keepHotRadius() + " chunks around players hot" : "";
+            status = "§a[Intercooler] Recompression running (" + mode + radius + ", target: "
                     + IdleRecompressor.lastTargetDescription() + "). "
                     + "Scanned: §f" + IdleRecompressor.filesScanned()
                     + "§a  Upgraded: §f" + IdleRecompressor.filesRecompressed()
                     + "§a  Already optimal: §f" + IdleRecompressor.filesAlreadyOptimal()
                     + "§a  Skipped: §f" + IdleRecompressor.filesUnstableSkipped()
+                    + "§a  Nothing to pack: §f" + IdleRecompressor.filesNothingToDo()
+                    + "§a  Low-memory skips: §f" + IdleRecompressor.filesLowMemorySkipped()
+                    + "§a  Chunks packed: §f" + IdleRecompressor.chunksPacked()
                     + "§a  Low-RAM pauses: §f" + IdleRecompressor.lowRamPauses()
                     + "§a  Saved: §f"    + fmtSize(IdleRecompressor.bytesSaved());
         } else {
@@ -731,6 +748,39 @@ public final class IntercoolerCommandRegistrar {
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "§a[Intercooler] Background recompression started (" + algoLabel + ")" + scopeLabel
                         + ". Progress: /intercooler afk-compress"), false);
+        return 1;
+    }
+
+    /**
+     * /intercooler cold [radius] [dimension]: packs every chunk more than {@code radius}
+     * chunks from all online players into the cold tier. Chunks near a player stay hot.
+     */
+    private static int executeCold(CommandContext<CommandSourceStack> ctx, int radius,
+                                   ServerLevel dimension) throws CommandSyntaxException {
+        Path dimensionFilter = null;
+        if (dimension != null) {
+            Path regionFolder = IntercoolerRuntime.regionFolderForDimension(dimension.dimension());
+            dimensionFilter = regionFolder != null ? regionFolder.getParent() : null;
+        }
+        CommandSourceStack source = ctx.getSource();
+        MinecraftServer server = source.getServer();
+        boolean started = IdleRecompressor.startColdPass(radius, dimensionFilter, summary -> server.execute(() -> {
+            try {
+                source.sendSuccess(() -> Component.literal("§a[Intercooler] Cold pass done: §f" + summary), true);
+            } catch (RuntimeException ignored) {
+                // The player who ran it may have left; the server log has the summary.
+            }
+        }));
+        if (!started) {
+            source.sendFailure(Component.literal("[Intercooler] A recompression is already running. "
+                    + "Stop it with /intercooler cold stop, or wait for it to finish."));
+            return 0;
+        }
+        String scope = dimension != null ? (" in " + rawArgumentText(ctx, "dimension")) : " in every dimension";
+        source.sendSuccess(() -> Component.literal(
+                "§a[Intercooler] Packing every chunk more than §f" + radius + "§a chunks from a player into the cold tier"
+                        + scope + ". Chunks near players stay hot. This runs in the background and can take a while "
+                        + "on a big world. Progress: §f/intercooler afk-compress§a, stop: §f/intercooler cold stop"), true);
         return 1;
     }
 

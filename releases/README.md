@@ -2,12 +2,32 @@
 
 Each release has its own folder. Inside it, a build that has several files (jar parts plus a download script) gets its own subfolder. A build that is a single jar sits directly in the release folder.
 
-- [`1.0.3/`](1.0.3/): Minecraft 26.3 (current)
+- [`1.0.4/`](1.0.4/): Minecraft 26.3 (current)
+- [`1.0.3/`](1.0.3/): Minecraft 26.3
 - [`1.0.2/`](1.0.2/): Minecraft 26.3
 - [`1.0.1/`](1.0.1/): Minecraft 26.3
 - [`1.0.0/`](1.0.0/): Minecraft 26.3
 
-## 1.0.3 for Minecraft 26.3 (current)
+## 1.0.4 for Minecraft 26.3 (current)
+
+Download [`intercooler-1.0.4.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.4/intercooler-1.0.4.jar) (single file, 9 MB) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only.
+
+Check the download against [`SHA256SUMS-1.0.4.txt`](1.0.4/SHA256SUMS-1.0.4.txt).
+
+Changes since 1.0.3 (most of a pre-generated world stayed hot):
+
+- New `/intercooler cold [radius] [dimension]`: packs every chunk more than `radius` chunks (default 20) from all online players into the cold tier now. Chunks near a player stay hot frames in the same file, so the area you play in is not packed only to be rewritten. `/intercooler cold stop` stops it, progress is in `/intercooler afk-compress`, and you get a summary in chat when it ends. Regions that were being saved when the pass reached them are retried once at the end.
+- Automatic cold packing no longer needs the whole server to have zero chunk activity for 20 minutes, which never happens while someone is playing (every autosave reset the timer). With players online it now packs, every 10 minutes, regions nobody wrote to for 10 minutes, keeping 20 chunks around each player hot (`coldWhilePlaying`, `coldKeepHotRadius`, `coldRegionQuietMinutes`). It pauses during Chunky or Distant Horizons pregen and when the server tick is struggling.
+- Bug fix: a region that was open in the cache when it was packed cold kept its old hot copy in memory, and its next save turned the whole region hot again. The cached copy is now dropped after packing.
+- Files that are already as cold as a run would make them are skipped after reading only their header, and no longer use up the automatic run's per-run budget (which could keep a run re-checking the same cold files).
+- The heap check before packing no longer counts a second copy of the region unless `coldStripLight` is on, so about one region-size less heap is needed and fewer regions are skipped for low memory.
+- Heap readings understand ZGC and Shenandoah (post-collection usage), so their lazily collected garbage no longer looks like critical memory pressure. The resident-cache trimmer now uses the same reading instead of raw used heap.
+- The region cache during Chunky/DH pregen is one slot per 512 MB of heap (8 to 32, 24 on a 12 GB heap) instead of always 8, which caused constant "cache full" flushes and reloads.
+- The hot/cold tier scan (health line, `/intercooler health`) keeps an index and only rereads files whose size or modification time changed.
+
+Worlds from 1.0.0 to 1.0.3 open unchanged. A partly cold region written by 1.0.4 is a normal Intercooler file that 1.0.3 can read too.
+
+## 1.0.3 for Minecraft 26.3
 
 Download [`intercooler-1.0.3.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.3/intercooler-1.0.3.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
 
