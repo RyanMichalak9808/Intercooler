@@ -370,6 +370,7 @@ public final class IdleRecompressor {
         FILES_FAILED.set(0);
         LOW_RAM_PAUSES.set(0);
         LOW_MEMORY_SKIPS.set(0);
+        LOW_MEMORY_LOGGED.set(false);
         FILES_NOTHING_TO_DO.set(0);
         FILES_RECENTLY_WRITTEN.set(0);
         CHUNKS_PACKED.set(0);
@@ -702,7 +703,9 @@ public final class IdleRecompressor {
     }
 
     private static int availableHeapPercent() {
-        return HeapGauge.headroomPercent();
+        long max = HeapGauge.maxHeap();
+        if (max == Long.MAX_VALUE) return 100;
+        return (int) Math.max(0L, Math.min(100L, HeapGauge.headroomAfterGc() * 100L / max));
     }
 
     /** Raw chunk bytes per cold part: the config cap, lowered on small heaps (max heap / 48, at least 16 MB). */
@@ -726,22 +729,39 @@ public final class IdleRecompressor {
         return bodyBytes * bodies + Math.min(bodyBytes, partBudget) * 6L + 16L * 1024L * 1024L;
     }
 
-    /** Keeps a quarter of the heap (at least 512 MB) for the game while cold jobs run. */
-    static boolean hasColdHeadroom(long need) {
-        long max = HeapGauge.maxHeap();
-        if (max == Long.MAX_VALUE) return true;
-        long reserve = Math.max(512L * 1024L * 1024L, max / 4L);
-        return HeapGauge.headroom() - reserve >= need;
+    /**
+     * Heap kept free for the game while a cold job runs: an eighth of the max heap,
+     * at least 512 MB and at most 2 GB. Before 1.0.5 this was a quarter, which on a
+     * 10-12 GB heap reserved more than the usual free heap and skipped every region.
+     */
+    static long coldReserveBytes(long maxHeap) {
+        return Math.max(512L * 1024L * 1024L, Math.min(2048L * 1024L * 1024L, maxHeap / 8L));
     }
 
-    private static final Set<Path> LOW_MEMORY_LOGGED = ConcurrentHashMap.newKeySet();
+    /** Heap a cold job may use: free heap (old-gen garbage counted as free) minus the reserve. */
+    static long coldUsableHeap() {
+        long max = HeapGauge.maxHeap();
+        if (max == Long.MAX_VALUE) return Long.MAX_VALUE;
+        return HeapGauge.headroomAfterGc() - coldReserveBytes(max);
+    }
+
+    /** True if {@code need} more bytes fit in the heap a cold job may use. */
+    static boolean hasColdHeadroom(long need) {
+        return coldUsableHeap() >= need;
+    }
+
+    /** Logs the first low-memory skip of a run; the rest are counted in the run's summary. */
+    private static final AtomicBoolean LOW_MEMORY_LOGGED = new AtomicBoolean(false);
 
     private static void noteLowMemorySkip(Path path, long need) {
-        if (LOW_MEMORY_LOGGED.add(path.toAbsolutePath().normalize())) {
+        if (LOW_MEMORY_LOGGED.compareAndSet(false, true)) {
+            long max = HeapGauge.maxHeap();
             IntercoolerRuntime.LOGGER.info("[Intercooler] Skipping cold compression of {} for now: it needs about {} MB "
-                            + "of free heap and only {} MB is free (after keeping a quarter of the heap for the game). "
-                            + "It will be tried again on a later run.",
-                    path.getFileName(), HeapGauge.mb(need), HeapGauge.mb(HeapGauge.headroom()));
+                            + "more heap, and only {} MB is usable ({} MB free minus {} MB kept for the game). "
+                            + "Other regions that are too big right now are counted in the run summary and tried "
+                            + "again on a later run.",
+                    path.getFileName(), HeapGauge.mb(need), HeapGauge.mb(Math.max(0L, coldUsableHeap())),
+                    HeapGauge.mb(HeapGauge.headroomAfterGc()), HeapGauge.mb(coldReserveBytes(max)));
         }
     }
 
@@ -883,7 +903,7 @@ public final class IdleRecompressor {
         long partBudget = coldPartBudgetBytes();
         // Cheap pre-check before unpacking anything: one part's working set must fit.
         if (!hasColdHeadroom(coldHeapNeed(partBudget, partBudget) - partBudget)) {
-            noteLowMemorySkip(path, coldHeapNeed(partBudget, partBudget));
+            noteLowMemorySkip(path, coldHeapNeed(partBudget, partBudget) - partBudget);
             return new RecompressResult(RecompressOutcome.LOW_MEMORY_SKIPPED, 0L);
         }
         byte[] body;
@@ -899,7 +919,7 @@ public final class IdleRecompressor {
         }
         long need = coldHeapNeed(body.length, partBudget) - body.length; // the body is already allocated
         if (!hasColdHeadroom(need)) {
-            noteLowMemorySkip(path, need + body.length);
+            noteLowMemorySkip(path, need);
             return new RecompressResult(RecompressOutcome.LOW_MEMORY_SKIPPED, 0L);
         }
 

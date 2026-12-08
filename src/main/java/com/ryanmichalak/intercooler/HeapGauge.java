@@ -100,6 +100,34 @@ public final class HeapGauge {
         return Math.max(0L, max - retained());
     }
 
+    /**
+     * Heap that is free or holds only garbage, as of the last collection that cleaned
+     * the old generation (1.0.5). G1 leaves dead objects in the old generation until its
+     * next mixed or full cycle, so on a busy Terrain Diffusion server "retained" can read
+     * 8 GB while only 3.5 GB is live, and any allocation that needs that room simply
+     * triggers the collection that frees it. Never lower than {@link #headroom()}.
+     */
+    public static long headroomAfterGc() {
+        long max = maxHeap();
+        if (max == Long.MAX_VALUE) return Long.MAX_VALUE;
+        long now = headroom();
+        if (!POOLS_OK) return now;
+        long live = 0L;
+        try {
+            for (MemoryPoolMXBean pool : RETAINED_POOLS) {
+                MemoryUsage u = pool.getUsage();
+                if (u == null) continue;
+                long used = u.getUsed();
+                MemoryUsage after = pool.getCollectionUsage();
+                if (after != null && after.getUsed() > 0L) used = Math.min(used, after.getUsed());
+                live += used;
+            }
+        } catch (Throwable t) {
+            return now;
+        }
+        return Math.max(now, max - live);
+    }
+
     public static int headroomPercent() {
         long max = maxHeap();
         if (max == Long.MAX_VALUE) return 100;

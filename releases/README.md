@@ -2,13 +2,24 @@
 
 Each release has its own folder. Inside it, a build that has several files (jar parts plus a download script) gets its own subfolder. A build that is a single jar sits directly in the release folder.
 
-- [`1.0.4/`](1.0.4/): Minecraft 26.3 (current)
+- [`1.0.5/`](1.0.5/): Minecraft 26.3 (current)
+- [`1.0.4/`](1.0.4/): Minecraft 26.3
 - [`1.0.3/`](1.0.3/): Minecraft 26.3
 - [`1.0.2/`](1.0.2/): Minecraft 26.3
 - [`1.0.1/`](1.0.1/): Minecraft 26.3
 - [`1.0.0/`](1.0.0/): Minecraft 26.3
 
-## 1.0.4 for Minecraft 26.3 (current)
+## 1.0.5 for Minecraft 26.3 (current): cold compression no longer skips regions with plenty of free memory
+
+Download [`intercooler-1.0.5.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.5/intercooler-1.0.5.jar) and put it in your `mods/` folder (replace the older Intercooler jar). Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.5.txt`](1.0.5/SHA256SUMS-1.0.5.txt).
+
+Changes since 1.0.4:
+
+- Fixed: cold compression skipped every region with "needs about 528 MB of free heap and only 2434 MB is free". The check kept a quarter of the heap for the game (about 2.7 GB on a 10.7 GB heap) on top of the region's needs, which was more than the free heap. It now keeps an eighth (at least 512 MB, at most 2 GB).
+- Free heap now counts dead objects that G1 has not yet cleaned out of the old generation, using each memory pool's size after its last collection. Allocating that room just makes Java collect them.
+- The skip message now shows the real numbers: what the region needs, what is usable, the free heap, and how much is kept for the game. It is logged once per run instead of once per region. The rest are counted in the run summary.
+
+## 1.0.4 for Minecraft 26.3
 
 Download [`intercooler-1.0.4.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.4/intercooler-1.0.4.jar) (single file, 9 MB) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only.
 
