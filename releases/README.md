@@ -2,14 +2,23 @@
 
 Each release has its own folder. Inside it, a build that has several files (jar parts plus a download script) gets its own subfolder. A build that is a single jar sits directly in the release folder.
 
-- [`1.0.5/`](1.0.5/): Minecraft 26.3 (current)
+- [`1.0.6/`](1.0.6/): Minecraft 26.3 (current)
+- [`1.0.5/`](1.0.5/): Minecraft 26.3
 - [`1.0.4/`](1.0.4/): Minecraft 26.3
 - [`1.0.3/`](1.0.3/): Minecraft 26.3
 - [`1.0.2/`](1.0.2/): Minecraft 26.3
 - [`1.0.1/`](1.0.1/): Minecraft 26.3
 - [`1.0.0/`](1.0.0/): Minecraft 26.3
 
-## 1.0.5 for Minecraft 26.3 (current): cold compression no longer skips regions with plenty of free memory
+## 1.0.6 for Minecraft 26.3 (current): quiet backup shutdown
+
+Download [`intercooler-1.0.6.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.6/intercooler-1.0.6.jar) and put it in your `mods/` folder (replace the older Intercooler jar). Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.6.txt`](1.0.6/SHA256SUMS-1.0.6.txt).
+
+Changes since 1.0.5:
+
+- Fixed the `Could not create backup for r.9.-4.linear: null` warning when a world closes. A backup still running at shutdown is interrupted, which raised an exception with no message. Those are now logged at debug level as "interrupted by shutdown, will retry next time", and the backup is retried on the next start. Any other backup failure now names the exception instead of printing `null`.
+
+## 1.0.5 for Minecraft 26.3: cold compression no longer skips regions with plenty of free memory
 
 Download [`intercooler-1.0.5.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.5/intercooler-1.0.5.jar) and put it in your `mods/` folder (replace the older Intercooler jar). Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.5.txt`](1.0.5/SHA256SUMS-1.0.5.txt).
 

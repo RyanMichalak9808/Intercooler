@@ -1267,6 +1267,25 @@ public class LinearRegionFile {
         }
     }
 
+    /**
+     * Backups running when the world closes are interrupted by shutdownBackupExecutor(); those
+     * exceptions carry no message (it used to log "...: null"). Log them quietly, and name the
+     * exception for every other failure.
+     */
+    private static void logBackupFailure(String what, Path src, IOException e) {
+        boolean shutdown = e instanceof java.nio.channels.ClosedByInterruptException
+                || e instanceof java.io.InterruptedIOException
+                || e instanceof java.nio.channels.ClosedChannelException
+                || Thread.currentThread().isInterrupted();
+        if (shutdown) {
+            IntercoolerRuntime.LOGGER.debug("[Intercooler] Backup of {} interrupted by shutdown, will retry next time ({})",
+                    src.getFileName(), e.getClass().getSimpleName());
+            return;
+        }
+        String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getName();
+        IntercoolerRuntime.LOGGER.warn("[Intercooler] Could not {} backup for {}: {}", what, src.getFileName(), detail);
+    }
+
     private void createBackupIfAbsent(long scheduledMutationVersion) {
         if (backedUp) return;
         backedUp = true; // set eagerly so concurrent flushes don't double-submit
@@ -1284,8 +1303,7 @@ public class LinearRegionFile {
                     completeBackupTask(scheduledMutationVersion);
                     IntercoolerRuntime.LOGGER.debug("[Intercooler] Created backup: {}", bak.getFileName());
                 } catch (IOException e) {
-                    IntercoolerRuntime.LOGGER.warn("[Intercooler] Could not create backup for {}: {}",
-                            src.getFileName(), e.getMessage());
+                    logBackupFailure("create", src, e);
                     lock.writeLock().lock();
                     try {
                         backedUp = false; // allow retry on next flush
@@ -1321,8 +1339,7 @@ public class LinearRegionFile {
                             bak.getFileName(), changedChunkCount, changedBytes);
                 } catch (IOException e) {
                     clearBackupRefreshQueued();
-                    IntercoolerRuntime.LOGGER.warn("[Intercooler] Could not refresh backup for {}: {}",
-                            src.getFileName(), e.getMessage());
+                    logBackupFailure("refresh", src, e);
                 }
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
