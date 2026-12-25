@@ -2,13 +2,15 @@
 
 Each release has its own folder. Inside it, a build that has several files (jar parts plus a download script) gets its own subfolder. A build that is a single jar sits directly in the release folder.
 
+Only the current release sits at the top of this folder. Every older release is in [`archived releases/`](archived%20releases/).
+
 - [`1.0.6/`](1.0.6/): Minecraft 26.3 (current)
-- [`1.0.5/`](1.0.5/): Minecraft 26.3
-- [`1.0.4/`](1.0.4/): Minecraft 26.3
-- [`1.0.3/`](1.0.3/): Minecraft 26.3
-- [`1.0.2/`](1.0.2/): Minecraft 26.3
-- [`1.0.1/`](1.0.1/): Minecraft 26.3
-- [`1.0.0/`](1.0.0/): Minecraft 26.3
+- [`archived releases/1.0.5/`](archived%20releases/1.0.5/): Minecraft 26.3
+- [`archived releases/1.0.4/`](archived%20releases/1.0.4/): Minecraft 26.3
+- [`archived releases/1.0.3/`](archived%20releases/1.0.3/): Minecraft 26.3
+- [`archived releases/1.0.2/`](archived%20releases/1.0.2/): Minecraft 26.3
+- [`archived releases/1.0.1/`](archived%20releases/1.0.1/): Minecraft 26.3
+- [`archived releases/1.0.0/`](archived%20releases/1.0.0/): Minecraft 26.3
 
 ## 1.0.6 for Minecraft 26.3 (current): quiet backup shutdown
 
@@ -20,7 +22,7 @@ Changes since 1.0.5:
 
 ## 1.0.5 for Minecraft 26.3: cold compression no longer skips regions with plenty of free memory
 
-Download [`intercooler-1.0.5.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.5/intercooler-1.0.5.jar) and put it in your `mods/` folder (replace the older Intercooler jar). Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.5.txt`](1.0.5/SHA256SUMS-1.0.5.txt).
+Download [`intercooler-1.0.5.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.5/intercooler-1.0.5.jar) and put it in your `mods/` folder (replace the older Intercooler jar). Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.5.txt`](archived%20releases/1.0.5/SHA256SUMS-1.0.5.txt).
 
 Changes since 1.0.4:
 
@@ -30,9 +32,9 @@ Changes since 1.0.4:
 
 ## 1.0.4 for Minecraft 26.3
 
-Download [`intercooler-1.0.4.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.4/intercooler-1.0.4.jar) (single file, 9 MB) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only.
+Download [`intercooler-1.0.4.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.4/intercooler-1.0.4.jar) (single file, 9 MB) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only.
 
-Check the download against [`SHA256SUMS-1.0.4.txt`](1.0.4/SHA256SUMS-1.0.4.txt).
+Check the download against [`SHA256SUMS-1.0.4.txt`](archived%20releases/1.0.4/SHA256SUMS-1.0.4.txt).
 
 Changes since 1.0.3 (most of a pre-generated world stayed hot):
 
@@ -49,9 +51,9 @@ Worlds from 1.0.0 to 1.0.3 open unchanged. A partly cold region written by 1.0.4
 
 ## 1.0.3 for Minecraft 26.3
 
-Download [`intercooler-1.0.3.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.3/intercooler-1.0.3.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
+Download [`intercooler-1.0.3.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.3/intercooler-1.0.3.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
 
-Check the download against [`SHA256SUMS-1.0.3.txt`](1.0.3/SHA256SUMS-1.0.3.txt):
+Check the download against [`SHA256SUMS-1.0.3.txt`](archived%20releases/1.0.3/SHA256SUMS-1.0.3.txt):
 
 - Windows (PowerShell): `Get-FileHash intercooler-1.0.3.jar`
 - Linux/macOS: `sha256sum -c SHA256SUMS-1.0.3.txt`
@@ -71,9 +73,9 @@ Worlds from 1.0.0 to 1.0.2 open unchanged in 1.0.3. A tall region that 1.0.3 pac
 
 ## 1.0.2 for Minecraft 26.3
 
-Download [`intercooler-1.0.2.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.2/intercooler-1.0.2.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
+Download [`intercooler-1.0.2.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.2/intercooler-1.0.2.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
 
-Check the download against [`SHA256SUMS-1.0.2.txt`](1.0.2/SHA256SUMS-1.0.2.txt):
+Check the download against [`SHA256SUMS-1.0.2.txt`](archived%20releases/1.0.2/SHA256SUMS-1.0.2.txt):
 
 - Windows (PowerShell): `Get-FileHash intercooler-1.0.2.jar`
 - Linux/macOS: `sha256sum -c SHA256SUMS-1.0.2.txt`
@@ -92,9 +94,9 @@ Worlds from 1.0.0 and 1.0.1 open unchanged in 1.0.2.
 
 ## 1.0.1 for Minecraft 26.3
 
-Download [`intercooler-1.0.1.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.1/intercooler-1.0.1.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
+Download [`intercooler-1.0.1.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.1/intercooler-1.0.1.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
 
-Check the download against [`SHA256SUMS-1.0.1.txt`](1.0.1/SHA256SUMS-1.0.1.txt):
+Check the download against [`SHA256SUMS-1.0.1.txt`](archived%20releases/1.0.1/SHA256SUMS-1.0.1.txt):
 
 - Windows (PowerShell): `Get-FileHash intercooler-1.0.1.jar`
 - Linux/macOS: `sha256sum -c SHA256SUMS-1.0.1.txt`
@@ -110,9 +112,9 @@ Worlds from 1.0.0 open unchanged in 1.0.1.
 
 ## 1.0.0 for Minecraft 26.3
 
-Download [`intercooler-1.0.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.0/intercooler-1.0.0.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
+Download [`intercooler-1.0.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.0/intercooler-1.0.0.jar) (single file, 9 MB, no script needed) and put it in your server's (or singleplayer) `mods/` folder. Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only: players can join with a vanilla client.
 
-Check the download against [`SHA256SUMS-1.0.0.txt`](1.0.0/SHA256SUMS-1.0.0.txt):
+Check the download against [`SHA256SUMS-1.0.0.txt`](archived%20releases/1.0.0/SHA256SUMS-1.0.0.txt):
 
 - Windows (PowerShell): `Get-FileHash intercooler-1.0.0.jar`
 - Linux/macOS: `sha256sum -c SHA256SUMS-1.0.0.txt`

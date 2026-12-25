@@ -153,9 +153,10 @@ is not packed only to be rewritten a minute later. `/intercooler cold stop` stop
 
 ## Installing and removing
 
-Download [`intercooler-1.0.2.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.2/intercooler-1.0.2.jar)
-(9 MB, Minecraft 26.3, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums and older builds are in
-[`releases/`](releases/).
+Download [`intercooler-1.0.6.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.6/intercooler-1.0.6.jar)
+(9 MB, Minecraft 26.3, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums are in
+[`releases/`](releases/), which holds only the current version; older builds are in
+[`releases/archived releases/`](releases/archived%20releases/).
 
 Drop the jar into `mods/`. Existing `.mca` worlds and stock LinearReader `.linear` worlds are
 read and converted as regions are saved. Intercooler cannot be installed alongside LinearReader.
