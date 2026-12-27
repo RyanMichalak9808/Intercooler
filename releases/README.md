@@ -4,7 +4,8 @@ Each release has its own folder. Inside it, a build that has several files (jar 
 
 Only the current release sits at the top of this folder. Every older release is in [`archived releases/`](archived%20releases/).
 
-- [`1.0.6/`](1.0.6/): Minecraft 26.3 (current)
+- [`1.0.7/`](1.0.7/): Minecraft 26.1 to 26.4.1, one jar in `1.0.7/26.1-26.4/` (current)
+- [`archived releases/1.0.6/`](archived%20releases/1.0.6/): Minecraft 26.3
 - [`archived releases/1.0.5/`](archived%20releases/1.0.5/): Minecraft 26.3
 - [`archived releases/1.0.4/`](archived%20releases/1.0.4/): Minecraft 26.3
 - [`archived releases/1.0.3/`](archived%20releases/1.0.3/): Minecraft 26.3
@@ -12,9 +13,21 @@ Only the current release sits at the top of this folder. Every older release is 
 - [`archived releases/1.0.1/`](archived%20releases/1.0.1/): Minecraft 26.3
 - [`archived releases/1.0.0/`](archived%20releases/1.0.0/): Minecraft 26.3
 
-## 1.0.6 for Minecraft 26.3 (current): quiet backup shutdown
+## 1.0.7 – One Jar, for Minecraft 26.1 to 26.4.1 (current)
 
-Download [`intercooler-1.0.6.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.6/intercooler-1.0.6.jar) and put it in your `mods/` folder (replace the older Intercooler jar). Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.6.txt`](1.0.6/SHA256SUMS-1.0.6.txt).
+Download [`intercooler-1.0.7.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.7/26.1-26.4/intercooler-1.0.7.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.7.txt`](1.0.7/26.1-26.4/SHA256SUMS-1.0.7.txt).
+
+Changes since 1.0.6:
+
+- **One jar for 26.1 to 26.4.1.** 1.0.6 only started on 26.3. On 26.1 and 26.2 the region storage hook now finds the older method. On 26.4 the commands are registered the way that version requires.
+- **Fixed: "chunks near players stay hot" did not work in the Overworld, Nether and End.** Since 26.1, Minecraft keeps them in `dimensions/minecraft/...`, but Intercooler still looked in the old folders. So chunks around players could be packed cold, and `/intercooler cold <radius> <dimension>`, `afk-compress ... <dimension>`, `pin` and `prune-chunks` found nothing for those three dimensions.
+- On 26.4 and newer, a singleplayer world with cheats off can no longer run `/intercooler` commands, because that version only accepts Minecraft's own permission check. Turn cheats on (or open to LAN with cheats) to use them. Compression itself does not depend on it.
+
+Tested on a real server on all seven versions with C2ME, and on 26.1, 26.2, 26.3 and 26.4.1 also without it: generate chunks, pack them cold, restart, read them back. Not tested in a game client. The file format is unchanged.
+
+## 1.0.6 for Minecraft 26.3: quiet backup shutdown
+
+Download [`intercooler-1.0.6.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.6/intercooler-1.0.6.jar) and put it in your `mods/` folder (replace the older Intercooler jar). Needs Fabric Loader 0.20.1+, Fabric API and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.6.txt`](archived%20releases/1.0.6/SHA256SUMS-1.0.6.txt).
 
 Changes since 1.0.5:
 

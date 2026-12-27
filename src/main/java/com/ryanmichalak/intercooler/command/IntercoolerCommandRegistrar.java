@@ -12,6 +12,8 @@ import com.ryanmichalak.intercooler.linear.CompressionAlgorithm;
 import com.ryanmichalak.intercooler.linear.AtomicFiles;
 import com.ryanmichalak.intercooler.linear.DHPregenMonitor;
 import com.ryanmichalak.intercooler.linear.RegionTierScanner;
+import com.ryanmichalak.intercooler.minecraftapi.ArgumentCompat;
+import com.ryanmichalak.intercooler.minecraftapi.CommandPermissionCompat;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.context.CommandContext;
@@ -47,7 +49,7 @@ public final class IntercoolerCommandRegistrar {
 
         dispatcher.register(
                 Commands.literal("intercooler")
-                        .requires(permissionCheck)
+                        .requires(CommandPermissionCompat.adapt(permissionCheck))
                         .then(Commands.literal("cache_info")
                                 .executes(IntercoolerCommandRegistrar::executeInfo))
                         .then(Commands.literal("storage")
@@ -72,7 +74,7 @@ public final class IntercoolerCommandRegistrar {
                                         .executes(IntercoolerCommandRegistrar::executeSyncBackupsConfirm)))
                         .then(Commands.literal("save-all")
                                 .executes(IntercoolerCommandRegistrar::executeSaveAll)
-                                .then(Commands.argument("zstdLevel", IntegerArgumentType.integer(1, 22))
+                                .then(Commands.argument("zstdLevel", ArgumentCompat.integer(1, 22))
                                         .executes(IntercoolerCommandRegistrar::executeSaveAllWithLevel)))
                         .then(Commands.literal("clear-cache")
                                 .executes(IntercoolerCommandRegistrar::executeClearCache))
@@ -88,7 +90,7 @@ public final class IntercoolerCommandRegistrar {
                                         .then(Commands.literal("start")
                                                 .executes(ctx -> executeAfkCompressStart(
                                                         ctx, CompressionAlgorithm.Algorithm.ZSTD, null))
-                                                .then(Commands.argument("dimension", DimensionArgument.dimension())
+                                                .then(Commands.argument("dimension", ArgumentCompat.dimension())
                                                         .executes(ctx -> executeAfkCompressStart(
                                                                 ctx, CompressionAlgorithm.Algorithm.ZSTD,
                                                                 DimensionArgument.getDimension(ctx, "dimension"))))))
@@ -96,7 +98,7 @@ public final class IntercoolerCommandRegistrar {
                                         .then(Commands.literal("start")
                                                 .executes(ctx -> executeAfkCompressStart(
                                                         ctx, CompressionAlgorithm.Algorithm.BROTLI, null))
-                                                .then(Commands.argument("dimension", DimensionArgument.dimension())
+                                                .then(Commands.argument("dimension", ArgumentCompat.dimension())
                                                         .executes(ctx -> executeAfkCompressStart(
                                                                 ctx, CompressionAlgorithm.Algorithm.BROTLI,
                                                                 DimensionArgument.getDimension(ctx, "dimension"))))))
@@ -106,22 +108,22 @@ public final class IntercoolerCommandRegistrar {
                                 .executes(ctx -> executeCold(ctx, IntercoolerConfig.getColdKeepHotRadius(), null))
                                 .then(Commands.literal("stop")
                                         .executes(IntercoolerCommandRegistrar::executeAfkCompressStop))
-                                .then(Commands.argument("radius", IntegerArgumentType.integer(0, 256))
+                                .then(Commands.argument("radius", ArgumentCompat.integer(0, 256))
                                         .executes(ctx -> executeCold(ctx,
                                                 IntegerArgumentType.getInteger(ctx, "radius"), null))
-                                        .then(Commands.argument("dimension", DimensionArgument.dimension())
+                                        .then(Commands.argument("dimension", ArgumentCompat.dimension())
                                                 .executes(ctx -> executeCold(ctx,
                                                         IntegerArgumentType.getInteger(ctx, "radius"),
                                                         DimensionArgument.getDimension(ctx, "dimension"))))))
                         .then(Commands.literal("pin")
                                 .executes(IntercoolerCommandRegistrar::executePinHere)
-                                .then(Commands.argument("rx", IntegerArgumentType.integer())
-                                        .then(Commands.argument("rz", IntegerArgumentType.integer())
+                                .then(Commands.argument("rx", ArgumentCompat.integer())
+                                        .then(Commands.argument("rz", ArgumentCompat.integer())
                                                 .executes(IntercoolerCommandRegistrar::executePinCoords))))
                         .then(Commands.literal("unpin")
                                 .executes(IntercoolerCommandRegistrar::executeUnpinHere)
-                                .then(Commands.argument("rx", IntegerArgumentType.integer())
-                                        .then(Commands.argument("rz", IntegerArgumentType.integer())
+                                .then(Commands.argument("rx", ArgumentCompat.integer())
+                                        .then(Commands.argument("rz", ArgumentCompat.integer())
                                                 .executes(IntercoolerCommandRegistrar::executeUnpinCoords))))
                         .then(Commands.literal("pins")
                                 .executes(IntercoolerCommandRegistrar::executeListPins))
@@ -137,8 +139,8 @@ public final class IntercoolerCommandRegistrar {
                                     .executes(IntercoolerCommandRegistrar::executeGraphStop))
                                 .then(Commands.literal("status")
                                     .executes(IntercoolerCommandRegistrar::executeGraphStatus))
-                                .then(Commands.argument("args", StringArgumentType.greedyString())
-                                    .suggests(IntercoolerCommandRegistrar::suggestGraphArgs)
+                                .then(Commands.argument("args", ArgumentCompat.greedyString())
+                                    .suggests(ArgumentCompat.suggestions(IntercoolerCommandRegistrar::suggestGraphArgs))
                                     .executes(IntercoolerCommandRegistrar::executeGraph)))
         );
     }

@@ -1,6 +1,18 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.19.6'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
     id 'maven-publish'
+}
+
+// One jar covers every Minecraft version listed in gradle/minecraft-versions.txt. It is compiled against the version in
+// gradle.properties; -Pmc=<version> compiles and runs against another one instead, and tools/check-minecraft-versions.py boots a server with the finished jar on each.
+def mc = project.findProperty('mc')?.toString()
+if (mc && mc != project.minecraft_version) {
+    def row = file('gradle/minecraft-versions.txt').readLines()*.trim().findAll { it && !it.startsWith('#') }*.split(/\s+/).find { it[0] == mc }
+    if (!row) throw new GradleException("Minecraft ${mc} is not in gradle/minecraft-versions.txt")
+    ext.minecraft_version = row[0]
+    ext.fabric_version = row[1]
+    ext.modmenu_version = row[2]
+    layout.buildDirectory = file("build/mc${mc}")
 }
 
 version = project.mod_version

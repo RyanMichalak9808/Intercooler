@@ -1,6 +1,6 @@
 # Intercooler
 
-Intercooler is a server-side Fabric mod for Minecraft 26.3 (Java 25) that makes worlds much
+Intercooler is a server-side Fabric mod for Minecraft 26.1 to 26.4.1 (Java 25, one jar for all of them) that makes worlds much
 smaller on disk without slowing the server down. It works with a vanilla client and in
 singleplayer.
 
@@ -153,8 +153,8 @@ is not packed only to be rewritten a minute later. `/intercooler cold stop` stop
 
 ## Installing and removing
 
-Download [`intercooler-1.0.6.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.6/intercooler-1.0.6.jar)
-(9 MB, Minecraft 26.3, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums are in
+Download [`intercooler-1.0.7.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.7/26.1-26.4/intercooler-1.0.7.jar)
+(9 MB, Minecraft 26.1 to 26.4.1, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums are in
 [`releases/`](releases/), which holds only the current version; older builds are in
 [`releases/archived releases/`](releases/archived%20releases/).
 
@@ -172,6 +172,11 @@ engine.
 ```
 ./gradlew build
 ```
+
+The jar is compiled against 26.3 and runs on every version in `gradle/minecraft-versions.txt`. `-Pmc=26.4.1` compiles against
+another one. `tools/check-minecraft-versions.py <jar> <work folder>` starts a real server with the finished jar on each version,
+generates and packs chunks, restarts and reads them back. Run it before every release: some differences between versions
+only show up there.
 
 This needs Java 25. The jar is written to `build/libs/`.
 

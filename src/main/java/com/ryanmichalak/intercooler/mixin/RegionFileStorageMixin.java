@@ -20,6 +20,7 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Group;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -192,13 +193,35 @@ public abstract class RegionFileStorageMixin {
     }
 
     /**
-     * @author Intercooler
-     * @reason Return a LinearBackedRegionFile for c2me's direct RegionFile access path.
-     *         26.3 added a "create" parameter to vanilla's getRegionFile(ChunkPos, boolean);
-     *         Intercooler always resolves/creates its own storage regardless of this flag.
+     * Returns a LinearBackedRegionFile for c2me's direct RegionFile access path. The vanilla method is
+     * getRegionFile(ChunkPos) up to 26.2 and getRegionFile(ChunkPos, boolean create) from 26.3 on, so exactly one
+     * of these two injectors finds its target. Intercooler always resolves/creates its own storage, whatever the
+     * flag says.
      */
-    @Overwrite
-    private synchronized RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
+    @Group(name = "getRegionFile", min = 1, max = 1)
+    @Inject(
+            method = "getRegionFile(Lnet/minecraft/world/level/ChunkPos;Z)Lnet/minecraft/world/level/chunk/storage/RegionFile;",
+            at = @At("HEAD"),
+            cancellable = true,
+            require = 0
+    )
+    private void replaceRegionFile(ChunkPos pos, boolean create, CallbackInfoReturnable<RegionFile> cir) throws IOException {
+        cir.setReturnValue(backedRegionFile(pos));
+    }
+
+    @Group(name = "getRegionFile", min = 1, max = 1)
+    @Inject(
+            method = "getRegionFile(Lnet/minecraft/world/level/ChunkPos;)Lnet/minecraft/world/level/chunk/storage/RegionFile;",
+            at = @At("HEAD"),
+            cancellable = true,
+            require = 0
+    )
+    private void replaceRegionFileUpTo262(ChunkPos pos, CallbackInfoReturnable<RegionFile> cir) throws IOException {
+        cir.setReturnValue(backedRegionFile(pos));
+    }
+
+    @Unique
+    private synchronized RegionFile backedRegionFile(ChunkPos pos) throws IOException {
         ensureLinearCacheInitialized();
         long key = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
 

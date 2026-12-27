@@ -56,7 +56,7 @@ Intercooler keeps a `.linear.bak` restore copy of each region in a `backups/` fo
 
 | | |
 |---|---|
-| Minecraft | **26.3** |
+| Minecraft | **26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4, 26.4.1** (the same jar) |
 | Mod loader | **Fabric Loader 0.20.1** or newer |
 | Required mod | **Fabric API** |
 | Java | **25** or newer |
@@ -70,7 +70,7 @@ Intercooler is server-side. On a dedicated server, only the server needs it, and
 ## How to install
 
 1. **Back up your world.**
-2. Install Fabric Loader for Minecraft 26.3 and put **Fabric API** in your `mods` folder.
+2. Install Fabric Loader for your Minecraft version (26.1 to 26.4.1) and put **Fabric API** in your `mods` folder.
 3. Put the **Intercooler** jar in the `mods` folder (on the server, the server's `mods` folder). Remove LinearReader if you had it.
 4. Start the game or server. Regions are converted to Intercooler's format as they are saved.
 5. Optional: to compress the whole world right away instead of waiting for idle time, run `/intercooler afk-compress zstd start`.
