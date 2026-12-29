@@ -16,7 +16,7 @@
       "com.ryanmichalak.intercooler.config.ModMenuSupport"
     ]
   },
-  "mixins": ["intercooler.mixins.json"],
+  "mixins": ["intercooler.mixins.json", "intercooler.voxyserver.mixins.json"],
   "depends": {
     "fabricloader":  "${fabric_loader_dependency_range}",
     "minecraft":     "${minecraft_dependency_range}",

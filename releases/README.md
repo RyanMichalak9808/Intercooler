@@ -4,7 +4,8 @@ Each release has its own folder. Inside it, a build that has several files (jar 
 
 Only the current release sits at the top of this folder. Every older release is in [`archived releases/`](archived%20releases/).
 
-- [`1.2.0/`](1.2.0/): Minecraft 26.1 to 26.4.1, one jar in `1.2.0/26.1-26.4/` (current)
+- [`1.3.0/`](1.3.0/): Minecraft 26.1 to 26.4.1, one jar in `1.3.0/26.1-26.4/` (current)
+- [`archived releases/1.2.0/`](archived%20releases/1.2.0/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.1.0/`](archived%20releases/1.1.0/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.0.7/`](archived%20releases/1.0.7/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.0.6/`](archived%20releases/1.0.6/): Minecraft 26.3
@@ -15,9 +16,21 @@ Only the current release sits at the top of this folder. Every older release is 
 - [`archived releases/1.0.1/`](archived%20releases/1.0.1/): Minecraft 26.3
 - [`archived releases/1.0.0/`](archived%20releases/1.0.0/): Minecraft 26.3
 
-## 1.2.0 – Light Load, for Minecraft 26.1 to 26.4.1 (current)
+## 1.3.0 – Far Sight, for Minecraft 26.1 to 26.4.1 (current)
 
-Download [`intercooler-1.2.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.2.0/26.1-26.4/intercooler-1.2.0.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.2.0.txt`](1.2.0/26.1-26.4/SHA256SUMS-1.2.0.txt).
+Download [`intercooler-1.3.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.3.0/26.1-26.4/intercooler-1.3.0.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.3.0.txt`](1.3.0/26.1-26.4/SHA256SUMS-1.3.0.txt).
+
+Changes since 1.2.0:
+
+- **Works with [VoxyServer](https://modrinth.com/mod/voxyserver).** `/voxyserver import existing all` only looks for Minecraft's `.mca` files, so it found nothing in an Intercooler world. Now it reads the `.linear` files directly, hot or cold, without unpacking anything to disk. Made for VoxyServer 1.2.5. With another version whose import works differently, Intercooler says so in the log and leaves it alone.
+- **LODs from chunks packed without light** (`coldStripLight`) are lit: the light is worked out while importing. The chunks on disk are not changed.
+- The import uses all CPU cores but one while nobody is online, a quarter of them otherwise.
+
+The file format is unchanged: 1.0.3 and newer can read what 1.3.0 writes.
+
+## 1.2.0 – Light Load, for Minecraft 26.1 to 26.4.1
+
+Download [`intercooler-1.2.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.2.0/26.1-26.4/intercooler-1.2.0.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.2.0.txt`](archived%20releases/1.2.0/26.1-26.4/SHA256SUMS-1.2.0.txt).
 
 Changes since 1.1.0, all about playing on a big pregenerated world:
 

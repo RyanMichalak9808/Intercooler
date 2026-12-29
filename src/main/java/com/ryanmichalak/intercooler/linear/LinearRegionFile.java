@@ -1779,6 +1779,13 @@ public class LinearRegionFile {
         );
     }
 
+    /** Reads a region file and checks its signatures and checksum. The bytes live in a buffer this thread reuses. */
+    static EncodedLinearFile readVerified(Path src) throws IOException {
+        EncodedLinearFile encoded = readEncodedLinearFile(src);
+        verifyEncodedLinearFile(src, encoded);
+        return encoded;
+    }
+
     private static long verifyEncodedLinearFile(Path src, EncodedLinearFile encoded) throws IOException {
         long verifyStartNs = System.nanoTime();
         if (encoded.headerSignature != LINEAR_SIGNATURE) {

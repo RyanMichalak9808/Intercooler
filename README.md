@@ -161,7 +161,7 @@ is not packed only to be rewritten a minute later. `/intercooler cold stop` stop
 
 ## Installing and removing
 
-Download [`intercooler-1.2.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.2.0/26.1-26.4/intercooler-1.2.0.jar)
+Download [`intercooler-1.3.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.3.0/26.1-26.4/intercooler-1.3.0.jar)
 (9 MB, Minecraft 26.1 to 26.4.1, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums are in
 [`releases/`](releases/), which holds only the current version; older builds are in
 [`releases/archived releases/`](releases/archived%20releases/).
