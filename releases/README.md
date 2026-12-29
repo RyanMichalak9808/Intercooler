@@ -4,7 +4,8 @@ Each release has its own folder. Inside it, a build that has several files (jar 
 
 Only the current release sits at the top of this folder. Every older release is in [`archived releases/`](archived%20releases/).
 
-- [`1.1.0/`](1.1.0/): Minecraft 26.1 to 26.4.1, one jar in `1.1.0/26.1-26.4/` (current)
+- [`1.2.0/`](1.2.0/): Minecraft 26.1 to 26.4.1, one jar in `1.2.0/26.1-26.4/` (current)
+- [`archived releases/1.1.0/`](archived%20releases/1.1.0/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.0.7/`](archived%20releases/1.0.7/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.0.6/`](archived%20releases/1.0.6/): Minecraft 26.3
 - [`archived releases/1.0.5/`](archived%20releases/1.0.5/): Minecraft 26.3
@@ -14,9 +15,26 @@ Only the current release sits at the top of this folder. Every older release is 
 - [`archived releases/1.0.1/`](archived%20releases/1.0.1/): Minecraft 26.3
 - [`archived releases/1.0.0/`](archived%20releases/1.0.0/): Minecraft 26.3
 
-## 1.1.0 – Full Throttle, for Minecraft 26.1 to 26.4.1 (current)
+## 1.2.0 – Light Load, for Minecraft 26.1 to 26.4.1 (current)
 
-Download [`intercooler-1.1.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.1.0/26.1-26.4/intercooler-1.1.0.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.1.0.txt`](1.1.0/26.1-26.4/SHA256SUMS-1.1.0.txt).
+Download [`intercooler-1.2.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.2.0/26.1-26.4/intercooler-1.2.0.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.2.0.txt`](1.2.0/26.1-26.4/SHA256SUMS-1.2.0.txt).
+
+Changes since 1.1.0, all about playing on a big pregenerated world:
+
+- **Open regions stay compressed in memory.** Loading one chunk used to unpack its whole region, 50 to 110 MB on a tall world, and dozens of those could fill the heap ("critical memory pressure", regions thrown out and read again moments later). Now only the chunks the game asks for are unpacked, and what it saves is compressed again in the background.
+- **Cold files are packed in small pieces** (`coldPieceMB`, 4 MB, replaces `coldSegmentMaxMB`), so loading a chunk unpacks one piece instead of the whole region. Files packed by older versions still load, just slower the first time. Run `/intercooler cold` once to re-split them. They get about 3% bigger.
+- The memory limit for open regions now counts everything they hold and also applies to the most used ones. Regions stay open for 10 minutes instead of 45 seconds while there is room.
+- **Light is only stripped when you start a cold run yourself** (`coldStripLight`). Automatic runs used to strip it again after every visit, so the game relit and saved the same chunks over and over.
+- Backups of a region file are now a plain copy instead of being compressed again at zstd level 22.
+- Fixed: a region closed at the wrong moment could report a chunk as missing, or be saved with only the newest chunk in it.
+
+Measured on a scale 3 Terrain Diffusion world of 16,129 chunks, packed cold without light, with force-loaded chunks moving across it on a 4-core server with ZGC: 2,712 MB of memory in use after a full cleanup with 1.1.0, 942 MB with 1.2.0.
+
+The file format is unchanged: 1.0.3 and newer can read what 1.2.0 writes.
+
+## 1.1.0 – Full Throttle, for Minecraft 26.1 to 26.4.1
+
+Download [`intercooler-1.1.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.1.0/26.1-26.4/intercooler-1.1.0.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.1.0.txt`](archived%20releases/1.1.0/26.1-26.4/SHA256SUMS-1.1.0.txt).
 
 Changes since 1.0.7, all about packing a world faster:
 

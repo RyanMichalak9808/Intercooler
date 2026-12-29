@@ -727,8 +727,27 @@ public final class IdleRecompressor {
         BitSet hotOutside = (BitSet) t.hot().clone();
         if (keepHot != null) hotOutside.andNot(keepHot);
         if (!hotOutside.isEmpty()) return true;
+        if (IS_MANUAL.get() && hasBigPieces(t)) return true;
         return t.hot().isEmpty() && !t.present().isEmpty()
                 && t.tier() == IcRegionCodec.TIER_COLD && t.levelByte() < targetColdLevelByte;
+    }
+
+    /**
+     * Cold files from before 1.2.0 hold up to 64 MB of chunks per piece, all of which must be
+     * unpacked to load one chunk. Runs somebody started pack those again in small pieces.
+     */
+    static boolean hasBigPieces(RegionTierScanner.ChunkTable t) {
+        return t.pieces() > 0 && t.rawBytes() / t.pieces() > 4L * Math.max(coldPartBudgetBytes(),
+                t.rawBytes() / (IcRegionCodec.MAX_PARTS / 2));
+    }
+
+    private static boolean wantsSmallerPieces(Path path) {
+        if (!IS_MANUAL.get()) return false;
+        try {
+            return hasBigPieces(RegionTierScanner.chunkTable(path));
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** Queues one file on the cold workers; false if the run was interrupted while waiting for a slot. */
@@ -834,13 +853,22 @@ public final class IdleRecompressor {
         return (int) Math.max(0L, Math.min(100L, HeapGauge.headroomAfterGc() * 100L / max));
     }
 
-    /** Raw chunk bytes per cold part: the config cap, lowered on small heaps (max heap / 48, at least 16 MB). */
+    /**
+     * Light is only stripped by a run somebody started (coldStripLight on). The automatic passes
+     * pack what players just visited, and the game has only just recalculated the light there:
+     * stripping it again would make every visit recalculate and save the same chunks once more.
+     */
+    static boolean stripLightNow() {
+        return IntercoolerConfig.isColdStripLight() && !(RUNNING.get() && !IS_MANUAL.get());
+    }
+
     /** Tests only: forces a tiny part size so multi-part segments can be exercised with small regions. */
     static volatile long testPartBudgetOverride = 0L;
 
+    /** Raw chunk bytes per cold piece: the config cap, lowered on small heaps (max heap / 48, at least 16 MB). */
     static long coldPartBudgetBytes() {
         if (testPartBudgetOverride > 0L) return testPartBudgetOverride;
-        long cfg = IntercoolerConfig.getColdSegmentMaxMB() * 1024L * 1024L;
+        long cfg = IntercoolerConfig.getColdPieceMB() * 1024L * 1024L;
         long heapCap = Math.max(16L * 1024L * 1024L, HeapGauge.maxHeap() / 48L);
         return Math.min(cfg, heapCap);
     }
@@ -851,7 +879,7 @@ public final class IdleRecompressor {
      */
     static long coldHeapNeed(long bodyBytes, long partBudget) {
         // The second body-sized copy only exists when light is stripped.
-        long bodies = IntercoolerConfig.isColdStripLight() ? 2L : 1L;
+        long bodies = stripLightNow() ? 2L : 1L;
         return bodyBytes * bodies + Math.min(bodyBytes, partBudget) * 6L + 16L * 1024L * 1024L;
     }
 
@@ -974,7 +1002,8 @@ public final class IdleRecompressor {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
         }
 
-        if (CompressionAlgorithm.isAlreadyAsGoodAs(current, targetAlgorithm, targetLevelOrQuality)) {
+        if (CompressionAlgorithm.isAlreadyAsGoodAs(current, targetAlgorithm, targetLevelOrQuality)
+                && !wantsSmallerPieces(path)) {
             return new RecompressResult(RecompressOutcome.ALREADY_OPTIMAL, 0L);
         }
 
@@ -1030,7 +1059,8 @@ public final class IdleRecompressor {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
         }
         int levelByte = CompressionAlgorithm.encodeZstd(level) & 0xFF;
-        if (alreadyCold && (encoded.compressionLevel & 0xFF) >= levelByte) {
+        boolean resplit = wantsSmallerPieces(path);
+        if (alreadyCold && !resplit && (encoded.compressionLevel & 0xFF) >= levelByte) {
             return new RecompressResult(RecompressOutcome.ALREADY_OPTIMAL, 0L);
         }
         long partBudget = coldPartBudgetBytes();
@@ -1073,12 +1103,12 @@ public final class IdleRecompressor {
         if (partial) levelByte = CompressionAlgorithm.encodeZstd(hotLevel) & 0xFF;
 
         IcRegionCodec.ColdOptions opts = new IcRegionCodec.ColdOptions(level, IntercoolerConfig.getColdWindowLog(),
-                partBudget, IntercoolerConfig.isColdStripLight());
+                partBudget, stripLightNow());
         IcRegionCodec.ColdResult cold = partial
                 ? IcRegionCodec.encodeCold(body, opts, coldMask, IcDictionaries.forNewFrames(), hotLevel)
                 : IcRegionCodec.encodeCold(body, opts);
         byte[] payload = cold.payload();
-        if ((alreadyCold || partial) && payload.length >= oldLen) {
+        if ((alreadyCold || partial) && !resplit && payload.length >= oldLen) {
             return new RecompressResult(RecompressOutcome.NO_SIZE_GAIN, 0L);
         }
 

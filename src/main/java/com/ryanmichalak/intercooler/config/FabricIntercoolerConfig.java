@@ -30,7 +30,7 @@ public class FabricIntercoolerConfig {
      * Largest amount of chunk data (MB) packed into one cold part. Tall regions are split
      * into several parts so packing and unpacking never needs gigabytes of heap.
      */
-    public int coldSegmentMaxMB = 64;
+    public int coldPieceMB = 4;
 
     /**
      * Drop stored sky/block light from cold regions. Minecraft relights those
@@ -135,7 +135,7 @@ public class FabricIntercoolerConfig {
         coldThreads          = clamp(coldThreads,          1,  2);
         coldFullSpeedThreads = clamp(coldFullSpeedThreads, 0, 32);
         coldWindowLog        = coldWindowLog == 0 ? 0 : clamp(coldWindowLog, 20, 27);
-        coldSegmentMaxMB     = clamp(coldSegmentMaxMB,     8,  512);
+        coldPieceMB          = clamp(coldPieceMB,          1,  512);
         coldKeepHotRadius    = clamp(coldKeepHotRadius,    0,  256);
         coldRegionQuietMinutes = clamp(coldRegionQuietMinutes, 0, 1440);
         regionCacheSize      = clamp(regionCacheSize,      8,  1024);

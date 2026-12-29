@@ -633,6 +633,7 @@ public final class IntercoolerRuntime {
             // re-flushing the same regions over and over. Also at most one emergency round
             // every 30 s, since each round only helps once its flushes have finished.
             long heapHeadroom = HeapGauge.headroom();
+            LinearRegionFile.trimIfNeeded();
             if (StoragePolicyManager.isCriticalMemoryPressure(heapHeadroom)
                     && nowNs - lastEmergencyFlushNs >= EMERGENCY_FLUSH_COOLDOWN_NS) {
                 List<LinearRegionFile> emergencyCandidates = new ArrayList<>();
@@ -641,7 +642,11 @@ public final class IntercoolerRuntime {
                         emergencyCandidates.add(region);
                     }
                 }
-                if (!emergencyCandidates.isEmpty()) {
+                long emergencyBytes = 0L;
+                for (LinearRegionFile region : emergencyCandidates) emergencyBytes += region.estimateRamBytes();
+                // Saving regions early only helps when they are what fills the heap. A nearly full
+                // heap that something else fills is no reason for extra disk work every 30 s.
+                if (emergencyBytes >= StoragePolicyManager.residentBudgetBytes() / 4L) {
                     emergencyCandidates.sort(java.util.Comparator
                             .comparingLong(LinearRegionFile::estimateRamBytes)
                             .reversed());

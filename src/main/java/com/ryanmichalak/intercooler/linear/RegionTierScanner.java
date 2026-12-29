@@ -286,7 +286,7 @@ public final class RegionTierScanner {
      * stored as hot frames; {@code present} every chunk the file holds.
      */
     record ChunkTable(boolean ic, int tier, int levelByte, java.util.BitSet hot, java.util.BitSet present,
-                      long rawBytes) {}
+                      long rawBytes, int pieces) {}
 
     /** Reads only the 32-byte header and the Intercooler chunk table. */
     static ChunkTable chunkTable(Path file) throws IOException {
@@ -294,13 +294,13 @@ public final class RegionTierScanner {
             long size = ch.size();
             java.util.BitSet hot = new java.util.BitSet(IcRegionCodec.CHUNKS);
             java.util.BitSet present = new java.util.BitSet(IcRegionCodec.CHUNKS);
-            if (size < 40) return new ChunkTable(false, 0, 0, hot, present, 0L);
+            if (size < 40) return new ChunkTable(false, 0, 0, hot, present, 0L, 0);
             ByteBuffer head = readAt(ch, 0, 32);
             head.getLong();
             byte version = head.get();
             head.getLong();
             int levelByte = head.get() & 0xFF;
-            if (version != IcRegionCodec.IC_VERSION) return new ChunkTable(false, 0, levelByte, hot, present, 0L);
+            if (version != IcRegionCodec.IC_VERSION) return new ChunkTable(false, 0, levelByte, hot, present, 0L, 0);
             long pos = 32;
             ByteBuffer pre = readAt(ch, pos, 7);
             int tier = pre.get() & 0xFF;
@@ -328,7 +328,19 @@ public final class RegionTierScanner {
                     table.getInt();
                 }
             }
-            return new ChunkTable(true, tier, levelByte, hot, present, raw);
+            // Pieces of the cold segment: none, one, or the count stored after the member table.
+            int pieces = 0;
+            long segment = pos + table.position();
+            int codec = readAt(ch, segment, 1).get() & 0xFF;
+            if (codec == IcRegionCodec.SEG_MULTI) {
+                ByteBuffer bitmap = readAt(ch, segment + 9, IcRegionCodec.CHUNKS / 8);
+                int members = 0;
+                while (bitmap.hasRemaining()) members += Integer.bitCount(bitmap.get() & 0xFF);
+                pieces = readAt(ch, segment + 9 + IcRegionCodec.CHUNKS / 8 + members * 4L, 1).get() & 0xFF;
+            } else if (codec != IcRegionCodec.SEG_NONE) {
+                pieces = 1;
+            }
+            return new ChunkTable(true, tier, levelByte, hot, present, raw, pieces);
         } catch (java.nio.BufferUnderflowException e) {
             throw new IOException("truncated header", e);
         }

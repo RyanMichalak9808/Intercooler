@@ -46,6 +46,7 @@ public class LinearRegionFile {
     private static final int  MAX_DIRECT_BUFFER_SLACK_BYTES = 8192;
     private static final long ACCESS_TIMESTAMP_UPDATE_INTERVAL_NS = 1_000_000_000L;
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final int PACK_BATCH = 32;
 
     // Outer file header layout (32 bytes total):
     //   0  –  7 : LINEAR_SIGNATURE  (long)
@@ -66,20 +67,10 @@ public class LinearRegionFile {
      */
     private static volatile java.util.concurrent.ExecutorService backupExecutor = createBackupExecutor();
 
-    // Reusable byte-array buffers per flush thread — dramatically reduces GC pressure
-    // under heavy worldgen where flushes happen constantly.
-    private static final ThreadLocal<byte[][]> TL_FLUSH_BUFS =
-            ThreadLocal.withInitial(() -> new byte[2][]);
-
     // Reusable byte-array buffer per read thread for the *compressed* body read from disk.
     // Safe to pool because it is only ever used as decompression input and is never
     // retained after decompress() returns — true for every current caller (resident
     // region load, verifyOnDisk, and IdleRecompressor recompression).
-    //
-    // The DECOMPRESSED output is deliberately NOT pooled here: on the resident-load path
-    // it becomes `loadedBody` and is retained for the region's entire cache lifetime, so a
-    // shared thread-local buffer would let a later unrelated read on the same thread
-    // silently overwrite an already-cached region's chunk data.
     private static final ThreadLocal<byte[][]> TL_READ_BUFS =
             ThreadLocal.withInitial(() -> new byte[1][]);
 
@@ -91,6 +82,11 @@ public class LinearRegionFile {
     // pressure-gated trim's own timer, so it can't be starved out by pressure-trim activity.
     private static final AtomicLong LAST_IDLE_RELEASE_NS = new AtomicLong(0L);
     private static final long IDLE_RELEASE_SCAN_INTERVAL_NS = 5_000_000_000L; // 5s
+    private static final long IDLE_RELEASE_NS = 600_000_000_000L;           // 10 min
+    private static final long IDLE_RELEASE_LOW_MEMORY_NS = 90_000_000_000L; // 90s
+    private static final int  LOW_HEADROOM_PERCENT = 20;
+    /** Over budget, even regions used this recently may go (they are read back in milliseconds). */
+    private static final long OVER_BUDGET_MIN_IDLE_NS = 3_000_000_000L;     // 3s
 
     private static volatile Long testStateNowNs;
     private static volatile Long testStateNowMs;
@@ -108,9 +104,10 @@ public class LinearRegionFile {
     public final int regionZ;
 
     /**
-     * Rewritten chunks live as standalone byte arrays here.
-     * Chunks loaded from disk can instead stay as slices of {@link #loadedBody}
-     * until they are modified, avoiding 1024 allocations and copies per load.
+     * Unpacked chunk bytes, only while a chunk waits to be packed: {@code chunkData[i]} holds
+     * them at {@code chunkOffsets[i]} (several chunks can share one array). As soon as
+     * {@link RegionPacker} or a flush has made a frame for the chunk they are dropped, so an
+     * open region costs about as much memory as its file.
      */
     private final byte[][] chunkData    = new byte[CHUNK_COUNT][];
     private final int[]    chunkSizes   = new int[CHUNK_COUNT];
@@ -126,7 +123,11 @@ public class LinearRegionFile {
     // volatile so isDirty() is always fresh across threads without a lock.
     private volatile boolean dirty = false;
     private volatile boolean flushing = false;
-    private volatile long materializedBytes = 0L;
+    /** Heap held by unpacked chunk bytes, and by frames plus cold pieces. Written under the write lock. */
+    private volatile long rawBytes = 0L;
+    private volatile long packedBytes = 0L;
+    /** Chunk writes that were started but not committed yet; such a region must not be unloaded. */
+    private final java.util.concurrent.atomic.AtomicInteger openWrites = new java.util.concurrent.atomic.AtomicInteger();
     private volatile long lastAccessNs = stateNowNs();
     private volatile long lastMutationNs = lastAccessNs;
     private volatile long lastSuccessfulFlushNs = 0L;
@@ -141,13 +142,6 @@ public class LinearRegionFile {
     // volatile so the fast-path check in loadIfNeeded() is always fresh without a lock.
     private volatile boolean loaded = false;
 
-    /**
-     * Decompressed region body loaded from disk. Untouched chunks are served as
-     * slices of this array via {@link ByteArrayInputStream#ByteArrayInputStream(byte[], int, int)}.
-     */
-    @Nullable
-    private byte[] loadedBody;
-
     // ---- Intercooler encoded state (guarded by lock) ----
     /** Compressed hot frame for each chunk's CURRENT bytes, or null if it must be (re)compressed. */
     private final byte[][] frames = new byte[CHUNK_COUNT][];
@@ -155,7 +149,9 @@ public class LinearRegionFile {
     private final BitSet inSegment = new BitSet(CHUNK_COUNT);
     /** Bumped on every mutation of a chunk; guards frames computed outside the lock. */
     private final int[] chunkVersion = new int[CHUNK_COUNT];
-    @Nullable private IcRegionCodec.Segment segment;
+    /** Pieces of the cold segment, still packed. Each is unpacked only when one of its chunks is read. */
+    private List<IcRegionCodec.SegPart> segParts = List.of();
+    private boolean segLightStripped;
     @Nullable private IcDictionaries.Dict regionDict;
     private boolean regionDictFixed;
 
@@ -220,6 +216,7 @@ public class LinearRegionFile {
                 StoragePolicyManager.recordResidentReload(normalizedPath);
             }
             markAccessed();
+            if (rawBytes > 0L) RegionPacker.submit(this);
             trimResidentDataCache(this);
         }
     }
@@ -267,7 +264,7 @@ public class LinearRegionFile {
     }
 
     private void noteBackupChange(int idx, int oldLen, int newLen) {
-        frames[idx] = null;
+        setFrame(idx, null);
         inSegment.clear(idx);
         chunkVersion[idx]++;
         changedChunksSinceBackup.set(idx);
@@ -313,14 +310,51 @@ public class LinearRegionFile {
         }
     }
 
-    /** Clears the Intercooler encoded state. Caller holds the write lock. */
-    private void resetEncodedState() {
+    /** Drops everything held for this region. Caller holds the write lock. */
+    private void clearContents() {
+        Arrays.fill(chunkData, null);
+        Arrays.fill(chunkSizes, 0);
+        Arrays.fill(chunkOffsets, 0);
+        Arrays.fill(timestamps, 0);
+        chunkCount = 0;
+        totalDataBytes = 0L;
+        newestTimestamp = 0L;
+        RegionPacker.addWaiting(-rawBytes);
+        rawBytes = 0L;
+        packedBytes = 0L;
         Arrays.fill(frames, null);
         inSegment.clear();
-        segment = null;
+        segParts = List.of();
+        segLightStripped = false;
         regionDict = null;
         regionDictFixed = false;
         for (int i = 0; i < CHUNK_COUNT; i++) chunkVersion[i]++;
+    }
+
+    /** Sets or clears the unpacked bytes of a chunk. Caller holds the write lock; the size must be set after. */
+    private void setRaw(int idx, @Nullable byte[] data, int off, int len) {
+        long delta = (data != null ? len : 0) - (chunkData[idx] != null ? chunkSizes[idx] : 0);
+        chunkData[idx] = data;
+        chunkOffsets[idx] = data != null ? off : 0;
+        rawBytes += delta;
+        RegionPacker.addWaiting(delta);
+    }
+
+    private void setFrame(int idx, @Nullable byte[] frame) {
+        packedBytes += (frame != null ? frame.length : 0) - (frames[idx] != null ? frames[idx].length : 0);
+        frames[idx] = frame;
+    }
+
+    private void setSegParts(List<IcRegionCodec.SegPart> parts) {
+        for (IcRegionCodec.SegPart p : segParts) packedBytes -= p.len;
+        for (IcRegionCodec.SegPart p : parts) packedBytes += p.len;
+        segParts = parts;
+    }
+
+    private void fixRegionDict() {
+        if (regionDictFixed) return;
+        regionDict = IcDictionaries.forNewFrames();
+        regionDictFixed = true;
     }
 
     private int chunkLength(int idx) {
@@ -332,9 +366,7 @@ public class LinearRegionFile {
     }
 
     private long residentBytesEstimate() {
-        if (!loaded) return 0L;
-        byte[] body = loadedBody;
-        return (body != null ? body.length : 0L) + materializedBytes;
+        return loaded ? rawBytes + packedBytes : 0L;
     }
 
     private boolean isResidentTrimCandidate() {
@@ -371,17 +403,9 @@ public class LinearRegionFile {
         try {
             if (!loaded || dirty || flushing) return 0L;
             if (!ignorePin && IntercoolerRuntime.isPinnedNormalized(normalizedPath)) return 0L;
+            if (openWrites.get() > 0) return 0L;
             long freed = residentBytesEstimate();
-            resetEncodedState();
-            Arrays.fill(chunkData, null);
-            Arrays.fill(chunkSizes, 0);
-            Arrays.fill(chunkOffsets, 0);
-            Arrays.fill(timestamps, 0);
-            loadedBody = null;
-            chunkCount = 0;
-            totalDataBytes = 0L;
-            newestTimestamp = 0L;
-            materializedBytes = 0L;
+            clearContents();
             loaded = false;
             IntercoolerStats.recordResidentEviction();
             StoragePolicyManager.recordResidentEviction(normalizedPath, freed);
@@ -392,18 +416,10 @@ public class LinearRegionFile {
     }
 
     /**
-     * Proactively releases resident chunk data from any clean, idle, unpinned region,
-     * independent of overall heap/resident-byte pressure. The pressure-gated pass below
-     * only ever runs once total resident memory is ALREADY high (and stops as soon as it
-     * dips back under target), so a region that's been idle and clean for a while can
-     * otherwise sit fully resident for minutes just because the aggregate cache never
-     * happened to cross the pressure threshold. Vanilla Anvil never retains this kind of
-     * data at all once a chunk is saved; this keeps Intercooler's baseline footprint
-     * closer to that instead of only reacting once already under strain.
-     *
-     * Rate-limited to its own cadence since trimResidentDataCache() is called very often
-     * (every chunk read/write) and a full ALL_OPEN scan every single call would add real
-     * overhead under heavy load.
+     * Unloads clean, unpinned regions nobody has used for a while. An open region is about as
+     * big as its file, and unpacking a cold one again costs a noticeable moment, so regions
+     * stay for ten minutes while the heap has room and for a minute and a half when it is
+     * nearly full. The budget in {@link #trimResidentDataCache} applies on top of this.
      */
     private static void releaseIdleResidentDataProactively(@Nullable LinearRegionFile keep) {
         long nowNs = stateNowNs();
@@ -411,10 +427,12 @@ public class LinearRegionFile {
         if (nowNs - lastScanNs < IDLE_RELEASE_SCAN_INTERVAL_NS) return;
         if (!LAST_IDLE_RELEASE_NS.compareAndSet(lastScanNs, nowNs)) return;
 
+        long idleNs = com.ryanmichalak.intercooler.HeapGauge.headroomPercent() < LOW_HEADROOM_PERCENT
+                ? IDLE_RELEASE_LOW_MEMORY_NS : IDLE_RELEASE_NS;
         int releasedRegions = 0;
         long releasedBytes = 0L;
         for (LinearRegionFile region : ALL_OPEN) {
-            if (region == keep || !region.isResidentTrimCandidate()) continue;
+            if (region == keep || nowNs - region.lastAccessNs < idleNs || !region.isResidentTrimCandidate()) continue;
             long freed = region.releaseResidentDataIfPossible();
             if (freed <= 0L) continue;
             releasedRegions++;
@@ -467,9 +485,30 @@ public class LinearRegionFile {
             trimmedRegions++;
             trimmedBytes += freed;
         }
+        if (residentBytes > StoragePolicyManager.residentBudgetBytes()) {
+            // The hot set and the recently used regions alone are over the limit: the limit wins.
+            List<LinearRegionFile> rest = new ArrayList<>(ALL_OPEN);
+            java.util.Map<LinearRegionFile, Long> lastUse = new IdentityHashMap<>();
+            for (LinearRegionFile region : rest) lastUse.put(region, region.lastAccessNs);
+            rest.sort(Comparator.comparingLong(lastUse::get));
+            for (LinearRegionFile region : rest) {
+                if (residentBytes <= StoragePolicyManager.residentTargetBytes()) break;
+                if (region == keep || nowNs - lastUse.get(region) < OVER_BUDGET_MIN_IDLE_NS) continue;
+                long freed = region.releaseResidentDataIfPossible();
+                if (freed <= 0L) continue;
+                residentBytes -= freed;
+                trimmedRegions++;
+                trimmedBytes += freed;
+            }
+        }
         if (trimmedRegions > 0 || trimmedBytes > 0L) {
             StoragePolicyManager.recordResidentTrim(trimmedRegions, trimmedBytes);
         }
+    }
+
+    /** Applies the memory limits even when no region is being loaded or saved. */
+    public static void trimIfNeeded() {
+        trimResidentDataCache(null);
     }
 
     public long lastMutationTimeNs() {
@@ -502,58 +541,45 @@ public class LinearRegionFile {
         if (localIndex < 0 || localIndex >= CHUNK_COUNT) {
             throw new IllegalArgumentException("local chunk index out of range: " + localIndex);
         }
-        loadIfNeeded();
-        lock.readLock().lock();
-        try {
-            return chunkLength(localIndex);
-        } finally {
-            lock.readLock().unlock();
+        while (true) {
+            loadIfNeeded();
+            lock.readLock().lock();
+            try {
+                if (loaded) return chunkLength(localIndex);
+            } finally {
+                lock.readLock().unlock();
+            }
         }
     }
 
     public long estimateFileSizeAfterRemoving(BitSet localChunkBits) throws IOException {
-        loadIfNeeded();
-        markAccessed();
-
-        final byte[][] dataSnap;
-        final int[] sizeSnap;
-        final int[] offsetSnap;
-        final int[] tsSnap;
-        final int countSnapStart;
-        final long totalBytesSnapStart;
-        final byte[] bodySnap;
-
-        lock.readLock().lock();
-        try {
-            dataSnap = chunkData.clone();
-            sizeSnap = chunkSizes.clone();
-            offsetSnap = chunkOffsets.clone();
-            tsSnap = timestamps.clone();
-            countSnapStart = chunkCount;
-            totalBytesSnapStart = totalDataBytes;
-            bodySnap = loadedBody;
-        } finally {
-            lock.readLock().unlock();
-        }
-
-        int countSnap = countSnapStart;
-        long totalBytesSnap = totalBytesSnapStart;
+        HotSnapshot snap = snapshotLoaded();
         for (int idx = localChunkBits.nextSetBit(0); idx >= 0; idx = localChunkBits.nextSetBit(idx + 1)) {
-            int oldLen = sizeSnap[idx];
-            if (oldLen <= 0) continue;
-            dataSnap[idx] = null;
-            sizeSnap[idx] = 0;
-            offsetSnap[idx] = 0;
-            tsSnap[idx] = 0;
-            countSnap--;
-            totalBytesSnap -= oldLen;
+            snap.data[idx] = null;
+            snap.frames[idx] = null;
+            snap.sizes[idx] = 0;
+            snap.timestamps[idx] = 0;
+            snap.inSegment.clear(idx);
         }
+        return 40L + snap.encode(IntercoolerConfig.getCompressionLevel()).payload().length;
+    }
 
-        return estimateSerializedFileSize(dataSnap, sizeSnap, offsetSnap, tsSnap, bodySnap, countSnap, totalBytesSnap);
+    /** Loads the region if needed and copies its state in one step. */
+    private HotSnapshot snapshotLoaded() throws IOException {
+        while (true) {
+            loadIfNeeded();
+            markAccessed();
+            lock.writeLock().lock();
+            try {
+                if (loaded) return new HotSnapshot(this);
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
     }
 
     public boolean canEvictFromCache() {
-        return !dirty && !flushing;
+        return !dirty && !flushing && openWrites.get() == 0;
     }
 
     public boolean accessedWithin(long windowNs) {
@@ -561,19 +587,21 @@ public class LinearRegionFile {
     }
 
     public boolean hasChunk(ChunkPos pos) {
-        try {
-            loadIfNeeded();
-        } catch (IOException e) {
-            IntercoolerRuntime.LOGGER.error("[Intercooler] Failed to load region in hasChunk for {}: {}",
-                    pos, e.getMessage());
-            return false;
-        }
-        markAccessed();
-        lock.readLock().lock();
-        try {
-            return chunkPresent(indexOf(pos));
-        } finally {
-            lock.readLock().unlock();
+        while (true) {
+            try {
+                loadIfNeeded();
+            } catch (IOException e) {
+                IntercoolerRuntime.LOGGER.error("[Intercooler] Failed to load region in hasChunk for {}: {}",
+                        pos, e.getMessage());
+                return false;
+            }
+            markAccessed();
+            lock.readLock().lock();
+            try {
+                if (loaded) return chunkPresent(indexOf(pos)); // else: unloaded in between, try again
+            } finally {
+                lock.readLock().unlock();
+            }
         }
     }
 
@@ -583,9 +611,11 @@ public class LinearRegionFile {
      */
     public void clearChunk(ChunkPos pos) {
         boolean changed = false;
+        openWrites.incrementAndGet(); // keeps the region from being unloaded in between
         try {
             loadIfNeeded();
         } catch (IOException e) {
+            openWrites.decrementAndGet();
             IntercoolerRuntime.LOGGER.error("[Intercooler] Failed to load region in clearChunk for {}: {}",
                     pos, e.getMessage());
             return;
@@ -595,21 +625,18 @@ public class LinearRegionFile {
         try {
             int idx = indexOf(pos);
             int oldLen = chunkLength(idx);
-            byte[] oldDirect = chunkData[idx];
-            int oldDirectLen = oldDirect != null ? oldDirect.length : 0;
             if (oldLen > 0) {
-                chunkData[idx] = null;
+                setRaw(idx, null, 0, 0);
                 chunkSizes[idx] = 0;
-                chunkOffsets[idx] = 0;
                 timestamps[idx] = 0;
                 chunkCount--;
                 totalDataBytes -= oldLen;
-                materializedBytes -= oldDirectLen;
                 noteBackupChange(idx, oldLen, 0);
                 markDirtyNow();
                 changed = true;
             }
         } finally {
+            openWrites.decrementAndGet();
             lock.writeLock().unlock();
         }
         if (changed) {
@@ -625,7 +652,13 @@ public class LinearRegionFile {
     public int clearChunksIfUnchanged(BitSet localChunkBits, long maxMutationTimeNs) throws IOException {
         if (localChunkBits.isEmpty()) return 0;
 
-        loadIfNeeded();
+        openWrites.incrementAndGet(); // keeps the region from being unloaded in between
+        try {
+            loadIfNeeded();
+        } catch (IOException | RuntimeException e) {
+            openWrites.decrementAndGet();
+            throw e;
+        }
         markAccessed();
         lock.writeLock().lock();
         try {
@@ -636,17 +669,13 @@ public class LinearRegionFile {
             int cleared = 0;
             for (int idx = localChunkBits.nextSetBit(0); idx >= 0; idx = localChunkBits.nextSetBit(idx + 1)) {
                 int oldLen = chunkLength(idx);
-                byte[] oldDirect = chunkData[idx];
-                int oldDirectLen = oldDirect != null ? oldDirect.length : 0;
                 if (oldLen <= 0) continue;
 
-                chunkData[idx] = null;
+                setRaw(idx, null, 0, 0);
                 chunkSizes[idx] = 0;
-                chunkOffsets[idx] = 0;
                 timestamps[idx] = 0;
                 chunkCount--;
                 totalDataBytes -= oldLen;
-                materializedBytes -= oldDirectLen;
                 noteBackupChange(idx, oldLen, 0);
                 cleared++;
             }
@@ -659,40 +688,191 @@ public class LinearRegionFile {
             }
             return cleared;
         } finally {
+            openWrites.decrementAndGet();
             lock.writeLock().unlock();
         }
     }
 
     @Nullable
     public DataInputStream read(ChunkPos pos) throws IOException {
-        loadIfNeeded(); // outside read lock — loadIfNeeded uses write lock internally
-        markAccessed();
         boolean statsEnabled = IntercoolerStats.isEnabled();
-        DataInputStream dis = null;
-        lock.readLock().lock();
-        try {
-            int idx = indexOf(pos);
-            byte[] direct = chunkData[idx];
-            int len = chunkSizes[idx];
-            if (len == 0) return null;
+        final int idx = indexOf(pos);
+        while (true) {
+            loadIfNeeded(); // outside read lock — loadIfNeeded uses write lock internally
+            markAccessed();
+            final byte[] raw;
+            final int off;
+            final int len;
+            final byte[] frame;
+            final IcDictionaries.Dict dict;
+            IcRegionCodec.SegPart part = null;
+            lock.readLock().lock();
+            try {
+                // Unloaded between the two lines above: load again. Reporting the chunk as
+                // missing here would make the game generate it anew.
+                if (!loaded) continue;
+                len = chunkSizes[idx];
+                if (len == 0) return null;
+                raw = chunkData[idx];
+                off = chunkOffsets[idx];
+                frame = frames[idx];
+                dict = regionDict;
+                if (raw == null && frame == null) {
+                    for (IcRegionCodec.SegPart p : segParts) if (p.members.get(idx)) { part = p; break; }
+                    if (part == null) throw new IOException("[Intercooler] No data for chunk " + pos + " in " + path.getFileName());
+                }
+            } finally {
+                lock.readLock().unlock();
+            }
+
             long t = statsEnabled ? System.nanoTime() : 0L;
             ByteArrayInputStream in;
-            if (direct != null) {
-                in = new ByteArrayInputStream(direct, 0, len);
+            if (raw != null) {
+                in = new ByteArrayInputStream(raw, off, len);
+            } else if (frame != null) {
+                byte[] out = new byte[len];
+                IcRegionCodec.unpackFrame(dict, frame, out, 0, len, idx);
+                in = new ByteArrayInputStream(out);
             } else {
-                byte[] body = loadedBody;
-                if (body == null) return null;
-                in = new ByteArrayInputStream(body, chunkOffsets[idx], len);
+                in = unpackPart(part, idx);
+                if (in == null) continue; // another thread unpacked or replaced it meanwhile
             }
-            dis = new DataInputStream(in);
             if (statsEnabled) {
                 IntercoolerStats.recordChunkRead(System.nanoTime() - t);
             }
-        } finally {
-            lock.readLock().unlock();
+            StoragePolicyManager.recordChunkReadNormalized(normalizedPath);
+            return new DataInputStream(in);
         }
-        StoragePolicyManager.recordChunkReadNormalized(normalizedPath);
-        return dis;
+    }
+
+    /**
+     * Unpacks one cold piece, keeps its chunks as unpacked bytes until {@link RegionPacker} has
+     * turned them into frames, and returns chunk {@code wanted}. Returns null if that chunk no
+     * longer comes from this piece. {@code wanted} is -1 when the piece is unpacked ahead of time.
+     */
+    @Nullable
+    private ByteArrayInputStream unpackPart(IcRegionCodec.SegPart part, int wanted) throws IOException {
+        final byte[] slab;
+        final int[] at = new int[CHUNK_COUNT];
+        final BitSet need;
+        synchronized (part) { // one thread unpacks, others wait for its result; other pieces are not blocked
+            int total = 0;
+            lock.readLock().lock();
+            try {
+                if (!loaded || !segParts.contains(part)) return null;
+                need = (BitSet) part.members.clone();
+                need.and(inSegment);
+                for (int i = need.nextSetBit(0); i >= 0; i = need.nextSetBit(i + 1)) {
+                    if (frames[i] != null || chunkData[i] != null) { need.clear(i); continue; }
+                    at[i] = total;
+                    total += part.sizes[i];
+                }
+            } finally {
+                lock.readLock().unlock();
+            }
+            if (need.isEmpty() || (wanted >= 0 && !need.get(wanted))) return null;
+
+            long startNs = System.nanoTime();
+            slab = new byte[total];
+            part.unpack((i, a, off, n) -> {
+                if (!need.get(i)) return;
+                if (n != part.sizes[i]) throw new IOException("segment chunk " + i + " has wrong size");
+                System.arraycopy(a, off, slab, at[i], n);
+            });
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            int threshold = IntercoolerConfig.getSlowIoThresholdMs();
+            if (wanted >= 0 && threshold >= 0 && elapsedMs > threshold) {
+                IntercoolerRuntime.LOGGER.warn("[Intercooler] Slow cold unpack: {} took {}ms for {} chunks, {}KB "
+                                + "(threshold {}ms).\n{}", path.getFileName(), elapsedMs, need.cardinality(), total / 1024L,
+                        threshold, diagnosticContext());
+            }
+
+            lock.writeLock().lock();
+            try {
+                if (loaded && segParts.contains(part)) {
+                    fixRegionDict();
+                    for (int i = need.nextSetBit(0); i >= 0; i = need.nextSetBit(i + 1)) {
+                        if (inSegment.get(i) && frames[i] == null && chunkData[i] == null) {
+                            setRaw(i, slab, at[i], part.sizes[i]);
+                        }
+                    }
+                }
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+        RegionPacker.submit(this);
+        if (wanted < 0) return null;
+        if (PlayerProximity.isNear(dimensionRoot, regionX, regionZ)) prefetchAround(part);
+        return new ByteArrayInputStream(slab, at[wanted], part.sizes[wanted]);
+    }
+
+    /** Players walk on into the pieces next to this one, so unpack those before they are asked for. */
+    private void prefetchAround(IcRegionCodec.SegPart part) {
+        List<IcRegionCodec.SegPart> parts = segParts;
+        int at = parts.indexOf(part);
+        for (int i : new int[]{at + 1, at - 1}) {
+            if (at < 0 || i < 0 || i >= parts.size()) continue;
+            IcRegionCodec.SegPart next = parts.get(i);
+            RegionPacker.prefetch(next.memberRaw, () -> {
+                try {
+                    unpackPart(next, -1);
+                } catch (IOException e) {
+                    // The real read reports it if the chunk is ever needed.
+                    IntercoolerRuntime.LOGGER.debug("[Intercooler] Prefetch in {} failed: {}", path.getFileName(), e.toString());
+                }
+            });
+        }
+    }
+
+    /**
+     * Packs every chunk that is only held unpacked, then drops the unpacked bytes. The work
+     * happens outside the lock; a chunk rewritten meanwhile keeps its new bytes.
+     */
+    void packWaiting() throws IOException {
+        final int[] idx = new int[PACK_BATCH];
+        final byte[][] data = new byte[PACK_BATCH][];
+        final int[] off = new int[PACK_BATCH];
+        final int[] len = new int[PACK_BATCH];
+        final int[] version = new int[PACK_BATCH];
+        while (rawBytes > 0L) {
+            int n = 0;
+            final IcDictionaries.Dict dict;
+            lock.readLock().lock();
+            try {
+                dict = regionDict;
+                for (int i = 0; i < CHUNK_COUNT && n < PACK_BATCH; i++) {
+                    if (chunkData[i] == null) continue;
+                    idx[n] = i;
+                    data[n] = chunkData[i];
+                    off[n] = chunkOffsets[i];
+                    len[n] = chunkSizes[i];
+                    version[n++] = chunkVersion[i];
+                }
+            } finally {
+                lock.readLock().unlock();
+            }
+            if (n == 0) return;
+            int level = Math.max(1, Math.min(21, IntercoolerRuntime.currentLiveCompressionLevel()));
+            byte[][] packed = new byte[n][];
+            for (int k = 0; k < n; k++) {
+                packed[k] = IcRegionCodec.packFrame(dict, level, data[k], off[k], len[k]);
+                data[k] = null;
+            }
+            lock.writeLock().lock();
+            try {
+                for (int k = 0; k < n; k++) adoptFrame(idx[k], version[k], dict, packed[k]);
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+    }
+
+    /** Swaps a chunk's unpacked bytes for its frame, unless the chunk changed. Caller holds the write lock. */
+    private void adoptFrame(int idx, int version, @Nullable IcDictionaries.Dict dict, byte[] frame) {
+        if (!loaded || chunkVersion[idx] != version || regionDict != dict) return;
+        if (frames[idx] == null) setFrame(idx, frame);
+        setRaw(idx, null, 0, 0);
     }
 
     /**
@@ -710,13 +890,18 @@ public class LinearRegionFile {
         // Load existing chunks before writing so we don't lose data in other slots.
         // This must happen before creating the output stream so that if loading
         // fails we throw immediately rather than silently losing the write.
-        loadIfNeeded();
-        markAccessed();
-        return new ChunkWriteOutputStream(this, indexOf(pos), Math.max(hint, MIN_CHUNK_WRITE_CAPACITY));
+        openWrites.incrementAndGet(); // until close(): the region must not be unloaded in between
+        try {
+            loadIfNeeded();
+            markAccessed();
+            return new ChunkWriteOutputStream(this, indexOf(pos), Math.max(hint, MIN_CHUNK_WRITE_CAPACITY));
+        } catch (IOException | RuntimeException | Error e) {
+            openWrites.decrementAndGet();
+            throw e;
+        }
     }
 
     void writeChunkBytes(ChunkPos pos, byte[] data, int length) throws IOException {
-        loadIfNeeded();
         markAccessed();
         commitChunkBytes(indexOf(pos), data, length);
     }
@@ -759,33 +944,12 @@ public class LinearRegionFile {
         if (!dirty) return;
 
         final long snapshotStartNs = System.nanoTime();
-        final byte[][] dataSnap;
-        final int[]    sizeSnap;
-        final int[]    offsetSnap;
-        final int[]    tsSnap;
-        final long     newestTsSnap;
-        final int      countSnap;
-        final long     totalBytesSnap;
-        final byte[]   bodySnap;
         final HotSnapshot hotSnap;
 
         lock.writeLock().lock();
         try {
             if (!dirty) return; // double-check after lock
-            dataSnap = chunkData.clone();
-            sizeSnap = chunkSizes.clone();
-            offsetSnap = chunkOffsets.clone();
-            tsSnap = timestamps.clone();
-            newestTsSnap = newestTimestamp;
-            countSnap = chunkCount;
-            totalBytesSnap = totalDataBytes;
-            bodySnap = loadedBody;
-            if (!regionDictFixed) {
-                regionDict = IcDictionaries.forNewFrames();
-                regionDictFixed = true;
-            }
-            hotSnap = new HotSnapshot(frames.clone(), (BitSet) inSegment.clone(), segment, regionDict,
-                    chunkVersion.clone());
+            hotSnap = new HotSnapshot(this);
             flushing = true;
             dirty = false;
         } finally {
@@ -796,12 +960,8 @@ public class LinearRegionFile {
             boolean ioOk = false;
             try {
                 long snapshotNs = System.nanoTime() - snapshotStartNs;
-                try {
-                    writeToDisk(dataSnap, sizeSnap, offsetSnap, tsSnap, bodySnap,
-                            newestTsSnap, countSnap, totalBytesSnap, snapshotNs, compressionLevelOverride, hotSnap);
-                } finally {
-                    adoptFrames(hotSnap);
-                }
+                writeToDisk(hotSnap, snapshotNs, compressionLevelOverride);
+                adoptFlushed(hotSnap);
                 ioOk = true;
                 lastSuccessfulFlushNs = stateNowNs();
             } finally {
@@ -859,26 +1019,65 @@ public class LinearRegionFile {
         flush();
     }
 
-    /** What a hot flush needs besides the raw chunk bytes. Arrays are private copies. */
-    private record HotSnapshot(byte[][] frames, BitSet inSegment, @Nullable IcRegionCodec.Segment segment,
-                               @Nullable IcDictionaries.Dict dict, int[] versions) {}
+    /** Private copy of a region's state for one flush. */
+    private static final class HotSnapshot {
+        final byte[][] data;
+        final int[] sizes;
+        final int[] offsets;
+        final int[] timestamps;
+        final byte[][] frames;
+        final BitSet inSegment;
+        /** The segment members before {@link #encode}, which may drop some from {@link #inSegment}. */
+        final BitSet inSegmentBefore;
+        final List<IcRegionCodec.SegPart> parts;
+        List<IcRegionCodec.SegPart> keptParts;
+        final boolean lightStripped;
+        final IcDictionaries.Dict dict;
+        final int[] versions;
+        final long newestTimestamp;
+        final int chunkCount;
+        final long totalBytes;
 
-    /** Keeps frames compressed during a flush, unless the chunk changed meanwhile. */
-    private void adoptFrames(HotSnapshot snap) {
+        /** Caller holds the region's write lock. */
+        HotSnapshot(LinearRegionFile r) {
+            r.fixRegionDict();
+            data = r.chunkData.clone();
+            sizes = r.chunkSizes.clone();
+            offsets = r.chunkOffsets.clone();
+            timestamps = r.timestamps.clone();
+            frames = r.frames.clone();
+            inSegment = (BitSet) r.inSegment.clone();
+            inSegmentBefore = (BitSet) r.inSegment.clone();
+            parts = r.segParts;
+            lightStripped = r.segLightStripped;
+            dict = r.regionDict;
+            versions = r.chunkVersion.clone();
+            newestTimestamp = r.newestTimestamp;
+            chunkCount = r.chunkCount;
+            totalBytes = r.totalDataBytes;
+        }
+
+        IcRegionCodec.HotResult encode(int level) throws IOException {
+            IcRegionCodec.HotResult result = IcRegionCodec.encodeHot(sizes, timestamps, new IcRegionCodec.ChunkBytes() {
+                @Override public byte[] array(int idx) { return data[idx]; }
+                @Override public int offset(int idx) { return offsets[idx]; }
+            }, frames, inSegment, parts, lightStripped, dict, level);
+            keptParts = result.parts();
+            return result;
+        }
+    }
+
+    /** Keeps what a finished flush packed, unless a chunk changed meanwhile. */
+    private void adoptFlushed(HotSnapshot snap) {
         lock.writeLock().lock();
         try {
-            if (snap.segment() != null && snap.inSegment().isEmpty() && segment == snap.segment()) {
-                // The flush dropped the cold segment; every live chunk now has a frame on disk.
-                segment = null;
-                inSegment.clear();
-            }
+            if (segParts != snap.parts) return; // unloaded and loaded again
             for (int i = 0; i < CHUNK_COUNT; i++) {
-                byte[] f = snap.frames()[i];
-                if (f != null && frames[i] == null && chunkVersion[i] == snap.versions()[i]
-                        && regionDict == snap.dict()) {
-                    frames[i] = f;
-                }
+                if (chunkVersion[i] != snap.versions[i]) continue;
+                if (snap.frames[i] != null) adoptFrame(i, snap.versions[i], snap.dict, snap.frames[i]);
+                if (snap.inSegmentBefore.get(i) && !snap.inSegment.get(i)) inSegment.clear(i);
             }
+            if (snap.keptParts.size() != snap.parts.size()) setSegParts(snap.keptParts);
         } finally {
             lock.writeLock().unlock();
         }
@@ -900,25 +1099,16 @@ public class LinearRegionFile {
     public void releaseChunkData() {
         lock.writeLock().lock();
         try {
-            resetEncodedState();
-            Arrays.fill(chunkData, null);
-            Arrays.fill(chunkSizes, 0);
-            Arrays.fill(chunkOffsets, 0);
-            Arrays.fill(timestamps, 0);
-            loadedBody = null;
-            chunkCount     = 0;
-            totalDataBytes = 0L;
-            newestTimestamp = 0L;
-            materializedBytes = 0L;
+            clearContents();
             loaded = false;
         } finally {
             lock.writeLock().unlock();
         }
     }
 
-    /** O(1) — backed by a running counter. */
+    /** Heap this region holds right now. O(1), backed by running counters. */
     public long estimateRamBytes() {
-        return totalDataBytes;
+        return residentBytesEstimate();
     }
 
     public Path    getPath()           { return path; }
@@ -1055,11 +1245,7 @@ public class LinearRegionFile {
      * Serializes and atomically writes a data snapshot to disk.
      * Called from flush() after the lock has been released.
      */
-    private void writeToDisk(byte[][] dataSnap, int[] sizeSnap, int[] offsetSnap,
-                             int[] tsSnap, @Nullable byte[] bodySnap,
-                             long newestTsSnap, int countSnap, long totalBytesSnap,
-                             long snapshotNs, @Nullable Integer compressionLevelOverride,
-                             HotSnapshot hot)
+    private void writeToDisk(HotSnapshot snap, long snapshotNs, @Nullable Integer compressionLevelOverride)
             throws IOException {
 
         Files.createDirectories(path.getParent());
@@ -1088,18 +1274,13 @@ public class LinearRegionFile {
                 ? compressionLevelOverride
                 : IntercoolerRuntime.currentLiveCompressionLevel();
 
-        int totalBytes = (int) totalBytesSnap;
-        int bodySize   = INNER_HEADER_SIZE + totalBytes;
+        int bodySize = INNER_HEADER_SIZE + (int) snap.totalBytes;
         long buildNs = 0L;
 
         // Intercooler hot encode: only chunks without a cached frame are
         // compressed (each on its own), the cold segment is copied as is.
         long compressStartNs = System.nanoTime();
-        final byte[] bodyRef = bodySnap;
-        byte[] payload = IcRegionCodec.encodeHot(sizeSnap, tsSnap, new IcRegionCodec.ChunkBytes() {
-            @Override public byte[] array(int idx) { return dataSnap[idx] != null ? dataSnap[idx] : bodyRef; }
-            @Override public int offset(int idx) { return dataSnap[idx] != null ? 0 : offsetSnap[idx]; }
-        }, hot.frames(), hot.inSegment(), hot.segment(), hot.dict(), compressionLevel);
+        byte[] payload = snap.encode(compressionLevel).payload();
         long compressNs = System.nanoTime() - compressStartNs;
         long compLen = payload.length;
 
@@ -1115,9 +1296,9 @@ public class LinearRegionFile {
         ByteBuffer outBuf = ByteBuffer.wrap(out, 0, outLen);
         outBuf.putLong(LINEAR_SIGNATURE);
         outBuf.put(IcRegionCodec.IC_VERSION);
-        outBuf.putLong(newestTsSnap);
+        outBuf.putLong(snap.newestTimestamp);
         outBuf.put(CompressionAlgorithm.encodeZstd(Math.max(1, Math.min(21, compressionLevel))));
-        outBuf.putShort((short) countSnap);
+        outBuf.putShort((short) snap.chunkCount);
         outBuf.putInt(payload.length);
         outBuf.putLong(checksum);
         outBuf.put(payload);
@@ -1163,7 +1344,7 @@ public class LinearRegionFile {
                             "timing: build={}ms compress={}ms write={}ms sync={}ms rename={}ms sync={}\n" +
                             "{}",
                     regionX, regionZ, elapsedMs, threshold,
-                    countSnap, bodySize / 1024L, compLen / 1024L,
+                    snap.chunkCount, bodySize / 1024L, compLen / 1024L,
                     String.format(java.util.Locale.ROOT, "%.1f", savedPct),
                     compressionLevel,
                     String.format(java.util.Locale.ROOT, "%.2f", throughputMBs),
@@ -1171,34 +1352,6 @@ public class LinearRegionFile {
                     syncNs / 1_000_000L, renameNs / 1_000_000L, dsync,
                     diagnosticContext());
         }
-    }
-
-    private int estimateSerializedFileSize(byte[][] dataSnap, int[] sizeSnap, int[] offsetSnap,
-                                           int[] tsSnap, @Nullable byte[] bodySnap,
-                                           int countSnap, long totalBytesSnap) throws IOException {
-        int compressionLevel = IntercoolerConfig.getCompressionLevel();
-        int totalBytes = (int) Math.max(0L, totalBytesSnap);
-        int bodySize = INNER_HEADER_SIZE + totalBytes;
-
-        byte[][] bufs = TL_FLUSH_BUFS.get();
-        if (bufs[0] == null || bufs[0].length < bodySize) {
-            bufs[0] = new byte[bodySize];
-        }
-        byte[] body = bufs[0];
-
-        serializeRegionBody(dataSnap, sizeSnap, offsetSnap, tsSnap, bodySnap, body, bodySize);
-
-        int maxCompLen = (int) ZstdSupport.compressBound(bodySize);
-        if (bufs[1] == null || bufs[1].length < maxCompLen) {
-            bufs[1] = new byte[maxCompLen];
-        }
-        byte[] compressedBuf = bufs[1];
-
-        long compLen = ZstdSupport.compress(compressedBuf, body, compressionLevel);
-        if (ZstdSupport.isError(compLen)) {
-            throw new IOException("[Intercooler] Zstd compression error while estimating size: " + ZstdSupport.getErrorName(compLen));
-        }
-        return 32 + (int) compLen + 8;
     }
 
     // -------------------------------------------------------------------------
@@ -1220,8 +1373,24 @@ public class LinearRegionFile {
 
     public static void writeBackupCopy(Path linearPath) throws IOException {
         CompressionAlgorithm.Algorithm backupAlgorithm = resolveBackupAlgorithm();
-        IdleRecompressor.recompressFileTo(
-                linearPath, backupPathFor(linearPath), backupAlgorithm, resolveBackupTargetLevelOrQuality(backupAlgorithm));
+        writeBackup(linearPath, backupPathFor(linearPath), backupAlgorithm);
+    }
+
+    /**
+     * Backs up one region file. An Intercooler file is copied as it is: it is already packed
+     * chunk by chunk, and packing a tall region again at level 22 took a core for up to a
+     * minute and hundreds of megabytes of heap for every region a player visited.
+     */
+    private static void writeBackup(Path src, Path bak, CompressionAlgorithm.Algorithm algorithm) throws IOException {
+        if (algorithm == CompressionAlgorithm.Algorithm.ZSTD) {
+            byte[] file = Files.readAllBytes(src);
+            if (file.length > 8 && file[8] == IcRegionCodec.IC_VERSION) {
+                Files.createDirectories(bak.getParent());
+                AtomicFiles.replace(bak.resolveSibling(bak.getFileName() + ".recompress.wip"), bak, file, 0, file.length);
+                return;
+            }
+        }
+        IdleRecompressor.recompressFileTo(src, bak, algorithm, resolveBackupTargetLevelOrQuality(algorithm), true);
     }
 
     private static CompressionAlgorithm.Algorithm resolveBackupAlgorithm() {
@@ -1299,7 +1468,7 @@ public class LinearRegionFile {
             getBackupExecutor().submit(() -> {
                 try {
                     CompressionAlgorithm.Algorithm algorithm = resolveBackupAlgorithm();
-                    IdleRecompressor.recompressFileTo(src, bak, algorithm, resolveBackupTargetLevelOrQuality(algorithm), true);
+                    writeBackup(src, bak, algorithm);
                     completeBackupTask(scheduledMutationVersion);
                     IntercoolerRuntime.LOGGER.debug("[Intercooler] Created backup: {}", bak.getFileName());
                 } catch (IOException e) {
@@ -1333,7 +1502,7 @@ public class LinearRegionFile {
             getBackupExecutor().submit(() -> {
                 try {
                     CompressionAlgorithm.Algorithm algorithm = resolveBackupAlgorithm();
-                    IdleRecompressor.recompressFileTo(src, bak, algorithm, resolveBackupTargetLevelOrQuality(algorithm),true);
+                    writeBackup(src, bak, algorithm);
                     completeBackupTask(scheduledMutationVersion);
                     IntercoolerRuntime.LOGGER.debug("[Intercooler] Refreshed backup: {} ({} changed chunk(s), {} changed byte(s))",
                             bak.getFileName(), changedChunkCount, changedBytes);
@@ -1460,8 +1629,12 @@ public class LinearRegionFile {
         }
     }
 
+    /** Caller holds the write lock. */
     private LoadValidationResult loadValidatedEncodedLinearFile(Path src, EncodedLinearFile encoded) throws IOException {
         long verifyNs = verifyEncodedLinearFile(src, encoded);
+        if (encoded.version == IcRegionCodec.IC_VERSION) return loadPacked(src, encoded, verifyNs);
+
+        // A classic .linear file is one solid block: unpack it all, RegionPacker makes the frames.
         DecompressedBody decompressed = decompressEncodedLinearFile(src, encoded);
         byte[] body = decompressed.bytes;
         if (body.length < INNER_HEADER_SIZE) {
@@ -1469,61 +1642,85 @@ public class LinearRegionFile {
         }
 
         long parseStartNs = System.nanoTime();
-        Arrays.fill(chunkData, null);
-        loadedBody = body;
-        materializedBytes = 0L;
-        resetEncodedState();
-        IcRegionCodec.Decoded ic = decompressed.ic;
-        if (ic != null) {
-            for (int i = 0; i < CHUNK_COUNT; i++) frames[i] = ic.frames[i];
-            inSegment.or(ic.inSegment);
-            segment = ic.segment;
-            boolean hasFrames = false;
-            for (byte[] f : ic.frames) if (f != null) { hasFrames = true; break; }
-            if (hasFrames) {
-                regionDict = ic.dict;
-                regionDictFixed = true;
-            }
-        }
-
+        int[] sizes = new int[CHUNK_COUNT];
+        int[] stamps = new int[CHUNK_COUNT];
+        int[] offsets = new int[CHUNK_COUNT];
         int headerPos = 0;
-        int offset = INNER_HEADER_SIZE;
-        long totalSz = 0L;
-        int realCount = 0;
+        long offset = INNER_HEADER_SIZE;
         for (int i = 0; i < CHUNK_COUNT; i++) {
-            int chunkSize = readIntBigEndian(body, headerPos);
-            int timestamp = readIntBigEndian(body, headerPos + 4);
+            sizes[i] = readIntBigEndian(body, headerPos);
+            stamps[i] = readIntBigEndian(body, headerPos + 4);
             headerPos += 8;
-            if (chunkSize < 0) {
+            if (sizes[i] < 0) {
                 throw new IOException("[Intercooler] Negative chunk size in: " + src + " at local index " + i);
             }
-
-            chunkSizes[i] = chunkSize;
-            timestamps[i] = timestamp;
-            if (chunkSize > 0) {
-                chunkOffsets[i] = offset;
-                realCount++;
-            } else {
-                chunkOffsets[i] = 0;
-            }
-            offset += chunkSize;
-            totalSz += chunkSize;
+            offsets[i] = (int) offset;
+            offset += sizes[i];
         }
-
         if (offset != body.length) {
             throw new IOException("[Intercooler] Inner size mismatch in: " + src
                     + " (expected " + offset + ", got " + body.length + ")");
         }
-        if (realCount != encoded.chunkCount) {
-            throw new IOException("[Intercooler] Chunk count mismatch in: " + src
-                    + " (header says " + encoded.chunkCount + ", counted " + realCount + ")");
-        }
+        checkChunkCount(src, encoded, sizes);
 
+        clearContents();
+        fixRegionDict();
+        for (int i = 0; i < CHUNK_COUNT; i++) {
+            if (sizes[i] > 0) setRaw(i, body, offsets[i], sizes[i]);
+        }
+        adoptTable(encoded, sizes, stamps);
+        return new LoadValidationResult(verifyNs, decompressed.elapsedNs, System.nanoTime() - parseStartNs, body.length);
+    }
+
+    /** Intercooler files are taken over as they are: chunks are unpacked when they are read. */
+    private LoadValidationResult loadPacked(Path src, EncodedLinearFile encoded, long verifyNs) throws IOException {
+        long parseStartNs = System.nanoTime();
+        IcRegionCodec.Parsed ic;
+        try {
+            ic = IcRegionCodec.parse(encoded.compressedBody, encoded.compressedBodyLength);
+        } catch (IOException | RuntimeException e) {
+            throw new IOException("[Intercooler] Could not decode " + src.getFileName() + ": " + e.getMessage(), e);
+        }
+        checkChunkCount(src, encoded, ic.sizes);
+
+        clearContents();
+        boolean hasFrames = false;
+        for (int i = 0; i < CHUNK_COUNT; i++) {
+            if (ic.frames[i] == null) continue;
+            setFrame(i, ic.frames[i]);
+            hasFrames = true;
+        }
+        if (hasFrames) {
+            regionDict = ic.dict;
+            regionDictFixed = true;
+        } else {
+            fixRegionDict();
+        }
+        inSegment.or(ic.inSegment);
+        setSegParts(ic.parts);
+        segLightStripped = ic.segment != null && ic.segment.lightStripped();
+        adoptTable(encoded, ic.sizes, ic.timestamps);
+        return new LoadValidationResult(verifyNs, 0L, System.nanoTime() - parseStartNs,
+                (int) Math.min(Integer.MAX_VALUE, INNER_HEADER_SIZE + ic.totalRaw));
+    }
+
+    private static void checkChunkCount(Path src, EncodedLinearFile encoded, int[] sizes) throws IOException {
+        int count = 0;
+        for (int size : sizes) if (size > 0) count++;
+        if (count != encoded.chunkCount) {
+            throw new IOException("[Intercooler] Chunk count mismatch in: " + src
+                    + " (header says " + encoded.chunkCount + ", counted " + count + ")");
+        }
+    }
+
+    private void adoptTable(EncodedLinearFile encoded, int[] sizes, int[] stamps) {
+        System.arraycopy(sizes, 0, chunkSizes, 0, CHUNK_COUNT);
+        System.arraycopy(stamps, 0, timestamps, 0, CHUNK_COUNT);
         newestTimestamp = encoded.newestTimestamp;
-        chunkCount = realCount;
-        totalDataBytes = totalSz;
-        long parseNs = System.nanoTime() - parseStartNs;
-        return new LoadValidationResult(verifyNs, decompressed.elapsedNs, parseNs, body.length);
+        chunkCount = encoded.chunkCount;
+        long total = 0L;
+        for (int size : sizes) total += size;
+        totalDataBytes = total;
     }
 
     private static ValidationResult validateEncodedLinearFile(Path src, EncodedLinearFile encoded) throws IOException {
@@ -1786,73 +1983,6 @@ public class LinearRegionFile {
         }
     }
 
-    private void serializeRegionBody(byte[][] dataSnap, int[] sizeSnap, int[] offsetSnap,
-                                     int[] tsSnap, @Nullable byte[] bodySnap,
-                                     byte[] body, int bodySize) throws IOException {
-        int headerPos = 0;
-        for (int i = 0; i < CHUNK_COUNT; i++) {
-            putIntBigEndian(body, headerPos, sizeSnap[i]);
-            putIntBigEndian(body, headerPos + 4, tsSnap[i]);
-            headerPos += 8;
-        }
-
-        int destPos = INNER_HEADER_SIZE;
-        int pendingSrcPos = -1;
-        int pendingLen = 0;
-        for (int i = 0; i < CHUNK_COUNT; i++) {
-            int len = sizeSnap[i];
-            if (len <= 0) {
-                continue;
-            }
-
-            byte[] direct = dataSnap[i];
-            if (direct != null) {
-                if (pendingLen > 0) {
-                    System.arraycopy(bodySnap, pendingSrcPos, body, destPos, pendingLen);
-                    destPos += pendingLen;
-                    pendingLen = 0;
-                }
-                System.arraycopy(direct, 0, body, destPos, len);
-                destPos += len;
-                continue;
-            }
-
-            if (bodySnap == null) {
-                throw new IOException("[Intercooler] Missing loaded body while serializing " + path.getFileName());
-            }
-
-            int srcPos = offsetSnap[i];
-            if (pendingLen == 0) {
-                pendingSrcPos = srcPos;
-                pendingLen = len;
-            } else if (pendingSrcPos + pendingLen == srcPos) {
-                pendingLen += len;
-            } else {
-                System.arraycopy(bodySnap, pendingSrcPos, body, destPos, pendingLen);
-                destPos += pendingLen;
-                pendingSrcPos = srcPos;
-                pendingLen = len;
-            }
-        }
-
-        if (pendingLen > 0) {
-            System.arraycopy(bodySnap, pendingSrcPos, body, destPos, pendingLen);
-            destPos += pendingLen;
-        }
-
-        if (destPos != bodySize) {
-            throw new IOException("[Intercooler] Serialized body size mismatch for " + path.getFileName()
-                    + " (expected " + bodySize + ", got " + destPos + ")");
-        }
-    }
-
-    private static void putIntBigEndian(byte[] dest, int offset, int value) {
-        dest[offset] = (byte) (value >>> 24);
-        dest[offset + 1] = (byte) (value >>> 16);
-        dest[offset + 2] = (byte) (value >>> 8);
-        dest[offset + 3] = (byte) value;
-    }
-
     private static int readIntBigEndian(byte[] src, int offset) {
         return ((src[offset] & 0xFF) << 24)
                 | ((src[offset + 1] & 0xFF) << 16)
@@ -1875,7 +2005,7 @@ public class LinearRegionFile {
                 | ((long) (src[offset + 7] & 0xFF));
     }
 
-    private void commitChunkBytes(int idx, byte[] newData, int newLen) {
+    private void commitChunkBytes(int idx, byte[] newData, int newLen) throws IOException {
         if (newLen < 0 || newLen > newData.length) {
             throw new IllegalArgumentException("chunk length out of bounds: " + newLen + " / " + newData.length);
         }
@@ -1883,35 +2013,32 @@ public class LinearRegionFile {
         byte[] ownedData = compactDirectBufferIfNeeded(newData, newLen);
         int ts = (int) (stateNowMs() / 1000L);
 
-        lock.writeLock().lock();
-        try {
-            byte[] oldDirect = chunkData[idx];
-            int oldDirectLen = oldDirect != null ? oldDirect.length : 0;
-            int oldLen = chunkLength(idx);
-
-            if (newLen == 0) {
-                chunkData[idx] = null;
-                chunkSizes[idx] = 0;
-                chunkOffsets[idx] = 0;
-                timestamps[idx] = 0;
-            } else {
-                chunkData[idx] = ownedData;
+        while (true) {
+            loadIfNeeded();
+            lock.writeLock().lock();
+            try {
+                // Never add a chunk to an unloaded region: the next flush would write a file
+                // that holds this chunk and none of the others.
+                if (!loaded) continue;
+                fixRegionDict();
+                int oldLen = chunkLength(idx);
+                setRaw(idx, newLen == 0 ? null : ownedData, 0, newLen);
                 chunkSizes[idx] = newLen;
-                chunkOffsets[idx] = 0;
-                timestamps[idx] = ts;
-                if (ts > newestTimestamp) newestTimestamp = ts;
+                timestamps[idx] = newLen == 0 ? 0 : ts;
+                if (newLen > 0 && ts > newestTimestamp) newestTimestamp = ts;
+
+                if (oldLen == 0 && newLen > 0) chunkCount++;
+                else if (oldLen > 0 && newLen == 0) chunkCount--;
+                totalDataBytes += newLen - oldLen;
+
+                noteBackupChange(idx, oldLen, newLen);
+                markDirtyNow();
+                break;
+            } finally {
+                lock.writeLock().unlock();
             }
-
-            if (oldLen == 0 && newLen > 0) chunkCount++;
-            else if (oldLen > 0 && newLen == 0) chunkCount--;
-            totalDataBytes += newLen - oldLen;
-            materializedBytes += (ownedData != null ? ownedData.length : 0) - oldDirectLen;
-
-            noteBackupChange(idx, oldLen, newLen);
-            markDirtyNow();
-        } finally {
-            lock.writeLock().unlock();
         }
+        RegionPacker.submit(this);
         StoragePolicyManager.recordChunkWriteNormalized(normalizedPath, newLen);
     }
 
@@ -1963,8 +2090,12 @@ public class LinearRegionFile {
         public void close() throws IOException {
             if (closed) return;
             closed = true;
-            owner.commitChunkBytes(chunkIndex, buffer, count);
-            buffer = EMPTY_BYTES;
+            try {
+                owner.commitChunkBytes(chunkIndex, buffer, count);
+            } finally {
+                owner.openWrites.decrementAndGet();
+                buffer = EMPTY_BYTES;
+            }
         }
 
         private void ensureOpen() throws IOException {

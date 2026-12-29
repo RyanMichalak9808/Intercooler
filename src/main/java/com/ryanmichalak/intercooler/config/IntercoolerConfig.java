@@ -47,7 +47,7 @@ public final class IntercoolerConfig {
     private static volatile boolean hotDictionaryEnabled = true;
     private static volatile int     coldCompressionLevel = 19;
     private static volatile int     coldWindowLog = 23;
-    private static volatile int     coldSegmentMaxMB = 64;
+    private static volatile int     coldPieceMB = 4;
     private static volatile boolean coldStripLight = false;
     private static volatile int     coldThreads = 1;
     private static volatile int     coldFullSpeedThreads = 0;
@@ -91,7 +91,7 @@ public final class IntercoolerConfig {
     public static int     getColdFullSpeedThreads()       { return coldFullSpeedThreads; }
     public static void    setColdFullSpeedThreads(int n)  { coldFullSpeedThreads = Math.max(0, Math.min(32, n)); }
     public static int     getColdWindowLog()              { return coldWindowLog; }
-    public static int     getColdSegmentMaxMB()           { return coldSegmentMaxMB; }
+    public static int     getColdPieceMB()                { return coldPieceMB; }
     public static boolean isColdWhilePlaying()            { return coldWhilePlaying; }
     public static int     getColdKeepHotRadius()          { return coldKeepHotRadius; }
     public static int     getColdRegionQuietMinutes()     { return coldRegionQuietMinutes; }
@@ -158,9 +158,9 @@ public final class IntercoolerConfig {
     }
 
     /** Cold-tier memory limits (window cap and part size). */
-    public static void setColdLimits(int coldWindowLog, int coldSegmentMaxMB) {
+    public static void setColdLimits(int coldWindowLog, int coldPieceMB) {
         IntercoolerConfig.coldWindowLog = coldWindowLog == 0 ? 0 : Math.max(20, Math.min(27, coldWindowLog));
-        IntercoolerConfig.coldSegmentMaxMB = Math.max(8, Math.min(512, coldSegmentMaxMB));
+        IntercoolerConfig.coldPieceMB = Math.max(1, Math.min(512, coldPieceMB));
     }
 
     /** Background cold packing while players are online (1.0.4). */

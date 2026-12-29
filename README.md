@@ -26,17 +26,23 @@ while people play or the run started by itself, and all CPU cores but one, witho
 start the run by command and nobody is online. Chunk NBT is split into columns (block palettes, packed block data unpacked to bytes,
 light nibbles, heightmaps, entity fields and so on), palettes are shared across the region, and
 the result is compressed with zstd 19 (window capped at 8 MB and small match tables, so a cold
-thread uses little native memory instead of about 1 GB at level 22). Very tall regions, such as Terrain
-Diffusion at large scales, are packed in parts of at most 64 MB of chunk data, so packing or loading
-one never needs more than a few hundred MB of heap. A region is skipped for that run, not forced,
+thread uses little native memory instead of about 1 GB at level 22). A region is packed in pieces of about 4 MB
+of chunk data, and loading a chunk only unpacks the piece it is in. A region is skipped for that run, not forced,
 when the heap does not have room for it. The transform is byte-exact and every cold region is
 decoded and compared before it replaces the hot file. If a cold chunk is later changed, only that
 chunk turns into a hot frame. The rest of the cold segment is carried over untouched until more
 than half of it is outdated.
 
-**Optional light stripping** (`coldStripLight = true`). Cold regions drop stored sky and block
-light. Minecraft relights those chunks on its light thread the next time they load. This makes
-cold worlds about 40% smaller again, at the cost of a slower first load of cold chunks.
+**Open regions stay compressed in memory.** A region that is in use keeps its chunks compressed and
+unpacks one only when the game asks for it, so an open region costs about as much memory as its file
+is big, not the 50 to 110 MB it unpacks to. Chunks the game saves are compressed again on background
+threads within moments.
+
+**Optional light stripping** (`coldStripLight = true`). A cold run you start by command drops stored
+sky and block light. Minecraft relights those chunks the next time they load and saves them again,
+so exploring such a world costs extra CPU time and the visited parts grow back. It saves 20 to 40%,
+depending on the world. Good for a backup or a download, less so for a world people play on,
+especially on a slow server. Automatic runs always keep light.
 
 ### Off the main thread
 
@@ -134,8 +140,8 @@ and generation MSPT was the same as Anvil (P99 13.7 ms vs 20.9 ms). Reloading th
 | `hotDictionary`        | true    | use the built-in dictionary for hot frames            |
 | `coldCompressionLevel` | 19      | zstd level for the cold tier                          |
 | `coldWindowLog`        | 23      | cold match window as a power of two (23 = 8 MB), 0 = zstd's choice |
-| `coldSegmentMaxMB`     | 64      | most chunk data packed together in one cold part      |
-| `coldStripLight`       | false   | drop stored light from cold regions                   |
+| `coldPieceMB`          | 4       | chunk data packed together in one piece of a cold file; loading a chunk unpacks one piece |
+| `coldStripLight`       | false   | drop stored light in cold runs started by command     |
 | `coldThreads`          | 1       | cold recompression threads (1–2), low priority        |
 | `coldFullSpeedThreads` | 0       | files packed at once when a run is started by command and nobody is online; 0 = all CPU cores but one |
 | `coldWhilePlaying`     | true    | pack quiet regions cold in the background while players are online |
@@ -155,7 +161,7 @@ is not packed only to be rewritten a minute later. `/intercooler cold stop` stop
 
 ## Installing and removing
 
-Download [`intercooler-1.1.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.1.0/26.1-26.4/intercooler-1.1.0.jar)
+Download [`intercooler-1.2.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.2.0/26.1-26.4/intercooler-1.2.0.jar)
 (9 MB, Minecraft 26.1 to 26.4.1, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums are in
 [`releases/`](releases/), which holds only the current version; older builds are in
 [`releases/archived releases/`](releases/archived%20releases/).

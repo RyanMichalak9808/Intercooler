@@ -154,13 +154,15 @@ public final class FabricConfigIO {
                 "(23 = 8 MB). Limits native (off-heap) memory, which levels 20-22 otherwise",
                 "push to about 1 GB per thread. Files stay readable by every zstd decoder.",
                 "Range: 20-27, or 0 to let zstd choose. Default = 23");
-        addInt(lines, "coldSegmentMaxMB", config.coldSegmentMaxMB,
-                "Most chunk data (MB) packed together in one cold part. Very tall worlds",
-                "(Terrain Diffusion at large scales) are split into several parts so cold",
-                "packing and loading never needs gigabytes of heap. Range: 8-512. Default = 64");
+        addInt(lines, "coldPieceMB", config.coldPieceMB,
+                "Chunk data (MB) packed together in one piece of a cold region file. Loading a",
+                "chunk unpacks only its own piece, so small pieces load faster and need less",
+                "memory; big ones are slightly smaller on disk (64 instead of 4 saves about 3%).",
+                "Replaces coldSegmentMaxMB. Range: 1-512. Default = 4");
         addBool(lines, "coldStripLight", config.coldStripLight,
-                "Drop stored light from cold regions; Minecraft relights them on load (light thread).",
-                "Much smaller worlds, slower first load of cold chunks.",
+                "Drop stored light when you start a cold run yourself (/intercooler cold). Saves about",
+                "a fifth, but the game must recalculate the light of every such chunk the first time",
+                "it loads. The automatic runs always keep light.",
                 "Default = false");
         addInt(lines, "coldThreads", config.coldThreads,
                 "Low-priority threads for cold recompression. Range: 1-2.",
@@ -233,7 +235,7 @@ public final class FabricConfigIO {
                     case "coldThreads" -> config.coldThreads = parseInt(key, value, config.coldThreads);
                     case "coldFullSpeedThreads" -> config.coldFullSpeedThreads = parseInt(key, value, config.coldFullSpeedThreads);
                     case "coldWindowLog" -> config.coldWindowLog = parseInt(key, value, config.coldWindowLog);
-                    case "coldSegmentMaxMB" -> config.coldSegmentMaxMB = parseInt(key, value, config.coldSegmentMaxMB);
+                    case "coldPieceMB" -> config.coldPieceMB = parseInt(key, value, config.coldPieceMB);
                     case "coldWhilePlaying" -> config.coldWhilePlaying = parseBoolean(key, value, config.coldWhilePlaying);
                     case "coldKeepHotRadius" -> config.coldKeepHotRadius = parseInt(key, value, config.coldKeepHotRadius);
                     case "coldRegionQuietMinutes" -> config.coldRegionQuietMinutes = parseInt(key, value, config.coldRegionQuietMinutes);

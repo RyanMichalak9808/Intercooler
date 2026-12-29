@@ -7,8 +7,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.List;
 
 /**
  * The Intercooler region payload (stored inside the familiar .linear outer
@@ -59,6 +61,126 @@ public final class IcRegionCodec {
     /** A compressed cold segment carried verbatim between flushes. */
     public record Segment(int codec, byte[] bytes, int rawLen, boolean lightStripped) {}
 
+    /**
+     * One independently packed piece of a cold segment: member bitmap, member sizes and one
+     * zstd frame, exactly as stored. A region keeps these bytes and unpacks a piece only when
+     * one of its chunks is asked for. Also serves as the lock for unpacking that piece.
+     */
+    static final class SegPart {
+        final int codec;
+        final byte[] b;
+        final int off;
+        final int len;
+        final int rawLen;
+        final BitSet members = new BitSet(CHUNKS);
+        final int[] sizes = new int[CHUNKS];
+        final long memberRaw;
+
+        SegPart(int codec, byte[] b, int off, int len, int rawLen) throws IOException {
+            if (codec != SEG_ZSTD_COLUMN && codec != SEG_ZSTD_RAW) throw new IOException("bad segment part codec " + codec);
+            if (len < BITMAP_BYTES || rawLen <= 0) throw new IOException("segment part too short");
+            this.codec = codec; this.b = b; this.off = off; this.len = len; this.rawLen = rawLen;
+            for (int i = 0; i < CHUNKS; i++) if ((b[off + (i >>> 3)] & (1 << (i & 7))) != 0) members.set(i);
+            int hdr = BITMAP_BYTES + members.cardinality() * 4;
+            if (len <= hdr) throw new IOException("segment part too short");
+            ByteBuffer lens = ByteBuffer.wrap(b, off + BITMAP_BYTES, hdr - BITMAP_BYTES);
+            long total = 0;
+            for (int i = members.nextSetBit(0); i >= 0; i = members.nextSetBit(i + 1)) {
+                sizes[i] = lens.getInt();
+                if (sizes[i] <= 0) throw new IOException("bad segment member size");
+                total += sizes[i];
+            }
+            memberRaw = total;
+        }
+
+        /** The same piece in an array of its own, so the rest of the old segment can be freed. */
+        SegPart detached() throws IOException {
+            return off == 0 && len == b.length ? this
+                    : new SegPart(codec, Arrays.copyOfRange(b, off, off + len), 0, len, rawLen);
+        }
+
+        void unpack(MemberSink sink) throws IOException {
+            decodeSegment(codec, b, off, len, rawLen, sink, 0);
+        }
+    }
+
+    /** Splits a segment into its pieces without unpacking any of them. */
+    static List<SegPart> partsOf(@Nullable Segment seg) throws IOException {
+        if (seg == null) return List.of();
+        byte[] b = seg.bytes();
+        if (seg.codec() != SEG_MULTI) return List.of(new SegPart(seg.codec(), b, 0, b.length, seg.rawLen()));
+        if (b.length < BITMAP_BYTES) throw new IOException("segment too short");
+        int members = 0;
+        for (int i = 0; i < BITMAP_BYTES; i++) members += Integer.bitCount(b[i] & 0xFF);
+        int hdr = BITMAP_BYTES + members * 4;
+        if (b.length <= hdr) throw new IOException("segment too short");
+        ByteBuffer in = ByteBuffer.wrap(b, hdr, b.length - hdr);
+        try {
+            int count = in.get() & 0xFF;
+            if (count < 1 || count > MAX_PARTS) throw new IOException("bad segment part count " + count);
+            List<SegPart> parts = new ArrayList<>(count);
+            for (int p = 0; p < count; p++) {
+                int codec = in.get() & 0xFF;
+                int raw = in.getInt();
+                int len = in.getInt();
+                if (len <= 0 || len > in.remaining()) throw new IOException("bad segment part size");
+                parts.add(new SegPart(codec, b, in.position(), len, raw));
+                in.position(in.position() + len);
+            }
+            if (in.hasRemaining()) throw new IOException("trailing bytes in multi-part segment");
+            return parts;
+        } catch (java.nio.BufferUnderflowException e) {
+            throw new IOException("truncated multi-part segment", e);
+        }
+    }
+
+    /** Joins pieces back into a segment; one piece alone keeps the plain layout. */
+    static Segment joinParts(List<SegPart> parts, boolean lightStripped) throws IOException {
+        if (parts.size() == 1) {
+            SegPart p = parts.get(0).detached();
+            return new Segment(p.codec, p.b, p.rawLen, lightStripped);
+        }
+        BitSet all = new BitSet(CHUNKS);
+        int[] sizes = new int[CHUNKS];
+        long len = 1, raw = 0;
+        for (SegPart p : parts) {
+            all.or(p.members);
+            for (int i = p.members.nextSetBit(0); i >= 0; i = p.members.nextSetBit(i + 1)) sizes[i] = p.sizes[i];
+            len += 9L + p.len;
+            raw += p.rawLen;
+        }
+        len += BITMAP_BYTES + all.cardinality() * 4L;
+        if (len > Integer.MAX_VALUE - 1024) throw new IOException("cold segment too large");
+        ByteBuffer sb = ByteBuffer.allocate((int) len);
+        byte[] bitmap = new byte[BITMAP_BYTES];
+        for (int i = all.nextSetBit(0); i >= 0; i = all.nextSetBit(i + 1)) bitmap[i >>> 3] |= (byte) (1 << (i & 7));
+        sb.put(bitmap);
+        for (int i = all.nextSetBit(0); i >= 0; i = all.nextSetBit(i + 1)) sb.putInt(sizes[i]);
+        sb.put((byte) parts.size());
+        for (SegPart p : parts) {
+            sb.put((byte) p.codec);
+            sb.putInt(p.rawLen);
+            sb.putInt(p.len);
+            sb.put(p.b, p.off, p.len);
+        }
+        // rawLen is informational for multi-part segments; clamp so it always fits the i32 field.
+        return new Segment(SEG_MULTI, sb.array(), (int) Math.min(Integer.MAX_VALUE, Math.max(1L, raw)), lightStripped);
+    }
+
+    /** A payload split into its pieces, with nothing unpacked yet. */
+    static final class Parsed {
+        int tier;
+        final int[] sizes = new int[CHUNKS];
+        final int[] timestamps = new int[CHUNKS];
+        final byte[][] frames = new byte[CHUNKS][];
+        /** Chunks served from the segment. */
+        final BitSet inSegment = new BitSet(CHUNKS);
+        @Nullable Segment segment;
+        List<SegPart> parts = List.of();
+        @Nullable IcDictionaries.Dict dict;
+        long totalRaw;
+    }
+
     /** Result of decoding a payload. */
     public static final class Decoded {
         public byte[] body;                 // standard linear body: 8 KiB header + chunk bytes
@@ -73,10 +195,11 @@ public final class IcRegionCodec {
     // Decode
     // ---------------------------------------------------------------------
 
-    public static Decoded decode(byte[] payload, int length) throws IOException {
+    /** Reads the chunk table, the frames and the segment pieces; nothing is decompressed. */
+    static Parsed parse(byte[] payload, int length) throws IOException {
         ByteBuffer in = ByteBuffer.wrap(payload, 0, length);
         try {
-            Decoded d = new Decoded();
+            Parsed d = new Parsed();
             d.tier = in.get() & 0xFF;
             int flags = in.get() & 0xFF;
             int dictId = in.getInt();
@@ -96,26 +219,23 @@ public final class IcRegionCodec {
                 }
             }
 
-            int[] loc = new int[CHUNKS];
-            int[] raw = new int[CHUNKS];
-            int[] ts = new int[CHUNKS];
             int[] frameLen = new int[CHUNKS];
-            long total = 0;
             for (int i = 0; i < CHUNKS; i++) {
-                loc[i] = in.get() & 0xFF;
-                if (loc[i] > LOC_FRAME) throw new IOException("bad chunk location " + loc[i]);
-                if (loc[i] != LOC_NONE) {
-                    raw[i] = in.getInt();
-                    ts[i] = in.getInt();
-                    if (raw[i] <= 0) throw new IOException("bad chunk size");
-                    total += raw[i];
-                }
-                if (loc[i] == LOC_FRAME) {
+                int loc = in.get() & 0xFF;
+                if (loc > LOC_FRAME) throw new IOException("bad chunk location " + loc);
+                if (loc == LOC_NONE) continue;
+                d.sizes[i] = in.getInt();
+                d.timestamps[i] = in.getInt();
+                if (d.sizes[i] <= 0) throw new IOException("bad chunk size");
+                d.totalRaw += d.sizes[i];
+                if (loc == LOC_FRAME) {
                     frameLen[i] = in.getInt();
                     if (frameLen[i] <= 0) throw new IOException("bad frame size");
+                } else {
+                    d.inSegment.set(i);
                 }
             }
-            if (INNER_HEADER_SIZE + total > Integer.MAX_VALUE - 16) throw new IOException("region too large");
+            if (INNER_HEADER_SIZE + d.totalRaw > Integer.MAX_VALUE - 16) throw new IOException("region too large");
 
             int segCodec = in.get() & 0xFF;
             if (segCodec != SEG_NONE) {
@@ -125,52 +245,78 @@ public final class IcRegionCodec {
                 byte[] seg = new byte[segLen];
                 in.get(seg);
                 d.segment = new Segment(segCodec, seg, segRaw, (flags & 1) != 0);
+                d.parts = partsOf(d.segment);
             }
-
-            byte[] body = new byte[(int) (INNER_HEADER_SIZE + total)];
-            ByteBuffer out = ByteBuffer.wrap(body);
-            int[] at = new int[CHUNKS];
-            int pos = INNER_HEADER_SIZE;
-            for (int i = 0; i < CHUNKS; i++) {
-                out.putInt(raw[i]);
-                out.putInt(ts[i]);
-                at[i] = pos;
-                pos += raw[i];
-            }
-            if (d.segment != null) {
-                // Unpack straight into the body, one chunk at a time; members that were
-                // superseded by newer hot frames are simply skipped.
-                decodeSegment(d.segment, (i, a, off, n) -> {
-                    if (loc[i] != LOC_SEGMENT) return;
-                    if (n != raw[i]) throw new IOException("segment chunk " + i + " has wrong size");
-                    System.arraycopy(a, off, body, at[i], n);
-                    d.inSegment.set(i);
-                });
-            }
-            for (int i = 0; i < CHUNKS; i++) {
-                switch (loc[i]) {
-                    case LOC_SEGMENT -> {
-                        if (!d.inSegment.get(i)) throw new IOException("segment chunk " + i + " missing");
-                    }
-                    case LOC_FRAME -> {
-                        if (frameLen[i] > in.remaining()) throw new IOException("frame truncated");
-                        byte[] frame = new byte[frameLen[i]];
-                        in.get(frame);
-                        long n = IcDictionaries.decompressFrame(d.dict, body, at[i], raw[i], frame, 0, frame.length);
-                        if (ZstdSupport.isError(n) || n != raw[i]) {
-                            throw new IOException("frame " + i + " failed to decompress");
-                        }
-                        d.frames[i] = frame;
-                    }
-                    default -> { }
+            for (int i = d.inSegment.nextSetBit(0); i >= 0; i = d.inSegment.nextSetBit(i + 1)) {
+                boolean found = false;
+                for (SegPart p : d.parts) {
+                    if (!p.members.get(i)) continue;
+                    if (found || p.sizes[i] != d.sizes[i]) throw new IOException("segment chunk " + i + " mismatch");
+                    found = true;
                 }
+                if (!found) throw new IOException("segment chunk " + i + " missing");
+            }
+            for (int i = 0; i < CHUNKS; i++) {
+                if (frameLen[i] == 0) continue;
+                if (frameLen[i] > in.remaining()) throw new IOException("frame truncated");
+                d.frames[i] = new byte[frameLen[i]];
+                in.get(d.frames[i]);
             }
             if (in.hasRemaining()) throw new IOException("trailing bytes in Intercooler payload");
-            d.body = body;
             return d;
         } catch (java.nio.BufferUnderflowException e) {
             throw new IOException("truncated Intercooler payload", e);
         }
+    }
+
+    /** Unpacks one hot frame into {@code dst}. */
+    static void unpackFrame(@Nullable IcDictionaries.Dict dict, byte[] frame, byte[] dst, int off, int rawLen, int idx)
+            throws IOException {
+        long n = IcDictionaries.decompressFrame(dict, dst, off, rawLen, frame, 0, frame.length);
+        if (ZstdSupport.isError(n) || n != rawLen) throw new IOException("frame " + idx + " failed to decompress");
+    }
+
+    static byte[] packFrame(@Nullable IcDictionaries.Dict dict, int level, byte[] src, int off, int len) throws IOException {
+        byte[] scratch = new byte[(int) ZstdSupport.compressBound(len)];
+        long n = IcDictionaries.compressFrame(dict, level, scratch, 0, scratch.length, src, off, len);
+        if (ZstdSupport.isError(n)) throw new IOException("zstd frame error: " + ZstdSupport.getErrorName(n));
+        return Arrays.copyOf(scratch, (int) n);
+    }
+
+    /** Unpacks a whole payload. Playing never needs this; the cold pass, verify and backups do. */
+    public static Decoded decode(byte[] payload, int length) throws IOException {
+        Parsed p = parse(payload, length);
+        Decoded d = new Decoded();
+        d.tier = p.tier;
+        d.dict = p.dict;
+        d.segment = p.segment;
+        d.frames = p.frames;
+        byte[] body = new byte[(int) (INNER_HEADER_SIZE + p.totalRaw)];
+        ByteBuffer out = ByteBuffer.wrap(body);
+        int[] at = new int[CHUNKS];
+        int pos = INNER_HEADER_SIZE;
+        for (int i = 0; i < CHUNKS; i++) {
+            out.putInt(p.sizes[i]);
+            out.putInt(p.timestamps[i]);
+            at[i] = pos;
+            pos += p.sizes[i];
+        }
+        if (p.segment != null) {
+            // Unpack straight into the body, one chunk at a time; members that were
+            // superseded by newer hot frames are simply skipped.
+            decodeSegment(p.segment, (i, a, off, n) -> {
+                if (!p.inSegment.get(i)) return;
+                if (n != p.sizes[i]) throw new IOException("segment chunk " + i + " has wrong size");
+                System.arraycopy(a, off, body, at[i], n);
+                d.inSegment.set(i);
+            });
+        }
+        if (!d.inSegment.equals(p.inSegment)) throw new IOException("segment chunks missing");
+        for (int i = 0; i < CHUNKS; i++) {
+            if (p.frames[i] != null) unpackFrame(p.dict, p.frames[i], body, at[i], p.sizes[i], i);
+        }
+        d.body = body;
+        return d;
     }
 
     private static final int BITMAP_BYTES = CHUNKS / 8;
@@ -275,54 +421,80 @@ public final class IcRegionCodec {
         int offset(int idx);
     }
 
+    /** A hot payload plus the segment pieces it still carries. */
+    record HotResult(byte[] payload, List<SegPart> parts) {}
+
     /**
-     * Encodes a hot payload. Chunks in {@code inSegment} are served from
-     * {@code segment} as is; every other present chunk is stored as a frame.
-     * {@code frames[i]} is reused when non-null, otherwise compressed here and
-     * written back into the array so the caller can cache it.
+     * Encodes a hot payload. Chunks in {@code inSegment} are served from the segment piece in
+     * {@code parts} that holds them; every other present chunk is stored as a frame.
+     * {@code frames[i]} is reused when non-null, otherwise compressed here and written back
+     * into the array so the caller can cache it.
+     *
+     * <p>A piece is carried over byte for byte while at least half of what it holds is still
+     * live. Otherwise its live chunks become hot frames, are removed from {@code inSegment}
+     * and the piece is dropped, so rewritten chunks never bloat a file for long (the next idle
+     * cold pass packs everything again).
      */
-    public static byte[] encodeHot(int[] sizes, int[] ts, ChunkBytes data, byte[][] frames,
-                                   BitSet inSegment, @Nullable Segment segment,
-                                   @Nullable IcDictionaries.Dict dict, int level) throws IOException {
-        // Carry the cold segment over only while at least half of what it holds
-        // is still live. Otherwise its live chunks become hot frames and the
-        // segment is dropped, so rewritten chunks never bloat a file for long
-        // (the next idle cold pass packs everything again).
-        boolean segmentUsed = false;
-        if (segment != null) {
+    static HotResult encodeHot(int[] sizes, int[] ts, ChunkBytes data, byte[][] frames, BitSet inSegment,
+                               List<SegPart> parts, boolean lightStripped,
+                               @Nullable IcDictionaries.Dict dict, int level) throws IOException {
+        List<SegPart> kept = new ArrayList<>(parts.size());
+        for (SegPart part : parts) {
+            BitSet live = (BitSet) part.members.clone();
+            live.and(inSegment);
             long liveRaw = 0;
-            for (int i = inSegment.nextSetBit(0); i >= 0; i = inSegment.nextSetBit(i + 1)) {
-                if (sizes[i] > 0) liveRaw += sizes[i];
+            boolean allReady = true;
+            for (int i = live.nextSetBit(0); i >= 0; i = live.nextSetBit(i + 1)) {
+                if (sizes[i] <= 0) { live.clear(i); continue; }
+                liveRaw += sizes[i];
+                allReady &= frames[i] != null || data.array(i) != null;
             }
-            segmentUsed = liveRaw > 0 && liveRaw * 2 >= segmentMemberRaw(segment);
-            if (!segmentUsed) inSegment.clear(); // tells the caller the segment was dropped
+            if (liveRaw > 0 && liveRaw * 2 >= part.memberRaw) {
+                kept.add(part);
+                continue;
+            }
+            if (!allReady) {
+                part.unpack((i, a, off, n) -> {
+                    if (live.get(i) && frames[i] == null) frames[i] = packFrame(dict, level, a, off, n);
+                });
+            }
+            inSegment.andNot(live);
         }
+        if (kept.size() < parts.size()) {
+            for (int i = 0; i < kept.size(); i++) kept.set(i, kept.get(i).detached());
+        }
+        Segment segment = kept.isEmpty() ? null : joinParts(kept, lightStripped);
+
         byte[] scratch = null;
+        long total = segment == null ? 0 : segment.bytes().length;
         for (int i = 0; i < CHUNKS; i++) {
-            if (sizes[i] <= 0) continue;
-            if (segmentUsed && inSegment.get(i)) continue;
-            if (frames[i] != null) continue;
-            int bound = (int) ZstdSupport.compressBound(sizes[i]);
-            if (scratch == null || scratch.length < bound) scratch = new byte[bound];
-            long n = IcDictionaries.compressFrame(dict, level, scratch, 0, bound, data.array(i), data.offset(i), sizes[i]);
-            if (ZstdSupport.isError(n)) throw new IOException("zstd frame error: " + ZstdSupport.getErrorName(n));
-            frames[i] = Arrays.copyOf(scratch, (int) n);
+            if (sizes[i] <= 0 || inSegment.get(i)) continue;
+            if (frames[i] == null) {
+                if (data.array(i) == null) throw new IOException("chunk " + i + " has no data");
+                int bound = (int) ZstdSupport.compressBound(sizes[i]);
+                if (scratch == null || scratch.length < bound) scratch = new byte[bound];
+                long n = IcDictionaries.compressFrame(dict, level, scratch, 0, bound, data.array(i), data.offset(i), sizes[i]);
+                if (ZstdSupport.isError(n)) throw new IOException("zstd frame error: " + ZstdSupport.getErrorName(n));
+                frames[i] = Arrays.copyOf(scratch, (int) n);
+            }
+            total += frames[i].length;
         }
 
-        ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
+        ByteArrayOutputStream bos = new ByteArrayOutputStream((int) Math.min(Integer.MAX_VALUE - 1024,
+                total + CHUNKS * 13L + 64 + (dict == null || dict.builtin() ? 0 : dict.bytes().length)));
         DataOutputStream out = new DataOutputStream(bos);
         out.writeByte(TIER_HOT);
-        out.writeByte(segmentUsed && segment.lightStripped() ? 1 : 0);
+        out.writeByte(segment != null && lightStripped ? 1 : 0);
         writeDict(out, dict);
         for (int i = 0; i < CHUNKS; i++) {
             if (sizes[i] <= 0) { out.writeByte(LOC_NONE); continue; }
-            boolean seg = segmentUsed && inSegment.get(i);
+            boolean seg = inSegment.get(i);
             out.writeByte(seg ? LOC_SEGMENT : LOC_FRAME);
             out.writeInt(sizes[i]);
             out.writeInt(ts[i]);
             if (!seg) out.writeInt(frames[i].length);
         }
-        if (segmentUsed) {
+        if (segment != null) {
             out.writeByte(segment.codec());
             out.writeInt(segment.rawLen());
             out.writeInt(segment.bytes().length);
@@ -331,11 +503,11 @@ public final class IcRegionCodec {
             out.writeByte(SEG_NONE);
         }
         for (int i = 0; i < CHUNKS; i++) {
-            if (sizes[i] <= 0 || (segmentUsed && inSegment.get(i))) continue;
+            if (sizes[i] <= 0 || inSegment.get(i)) continue;
             out.write(frames[i]);
         }
         out.flush();
-        return bos.toByteArray();
+        return new HotResult(bos.toByteArray(), kept);
     }
 
     /** Total raw size of every chunk the segment holds, live or superseded. */
@@ -475,7 +647,10 @@ public final class IcRegionCodec {
         }
 
         // Group members into parts by raw size.
-        long budget = Math.max(1L, opts.partRawBudget());
+        // A file holds at most MAX_PARTS pieces, so very tall regions get bigger ones.
+        long memberRaw = 0;
+        for (int i = 0; i < CHUNKS; i++) if (members[i]) memberRaw += sizes[i];
+        long budget = Math.max(Math.max(1L, opts.partRawBudget()), memberRaw / (MAX_PARTS / 2));
         java.util.List<boolean[]> groups = new java.util.ArrayList<>();
         boolean[] cur = null;
         long curRaw = 0;
@@ -502,39 +677,15 @@ public final class IcRegionCodec {
             allColumns &= part.codec == SEG_ZSTD_COLUMN;
         }
 
-        int segCodec;
-        byte[] segBytes;
-        long segRawTotal;
-        if (groups.size() == 1) {
-            segCodec = partCodec[0];
-            segBytes = partBytes[0];
-            segRawTotal = partRaw[0];
-        } else {
-            segCodec = SEG_MULTI;
-            byte[] bitmap = new byte[BITMAP_BYTES];
-            for (int i = 0; i < CHUNKS; i++) if (members[i]) bitmap[i >>> 3] |= (byte) (1 << (i & 7));
-            long len = BITMAP_BYTES + memberCount * 4L + 1;
-            segRawTotal = 0;
-            for (int p = 0; p < groups.size(); p++) {
-                len += 9L + partBytes[p].length;
-                segRawTotal += partRaw[p];
-            }
-            if (len > Integer.MAX_VALUE - 1024) throw new IOException("cold segment too large");
-            ByteBuffer sb = ByteBuffer.allocate((int) len);
-            sb.put(bitmap);
-            for (int i = 0; i < CHUNKS; i++) if (members[i]) sb.putInt(sizes[i]);
-            sb.put((byte) groups.size());
-            for (int p = 0; p < groups.size(); p++) {
-                sb.put((byte) partCodec[p]);
-                sb.putInt(partRaw[p]);
-                sb.putInt(partBytes[p].length);
-                sb.put(partBytes[p]);
-                partBytes[p] = null;
-            }
-            segBytes = sb.array();
+        List<SegPart> packed = new ArrayList<>(groups.size());
+        for (int p = 0; p < groups.size(); p++) {
+            packed.add(new SegPart(partCodec[p], partBytes[p], 0, partBytes[p].length, partRaw[p]));
+            partBytes[p] = null;
         }
-        // rawLen is informational for multi-part segments; clamp so it always fits the i32 field.
-        int segRawField = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, segRawTotal));
+        Segment joined = joinParts(packed, stripped);
+        int segCodec = joined.codec();
+        byte[] segBytes = joined.bytes();
+        int segRawField = joined.rawLen();
 
         long frameTotal = 0;
         for (byte[] f : frames) if (f != null) frameTotal += f.length;

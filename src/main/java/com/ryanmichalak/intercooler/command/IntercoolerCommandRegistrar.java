@@ -202,7 +202,7 @@ public final class IntercoolerCommandRegistrar {
                 + "§7  Open regions : §f" + open  + "\n"
                 + "§7  Dirty regions: §f" + dirty + "\n"
                 + "§7  Chunk RAM est: §f" + String.format("%.2f MB", bytes / (1024.0 * 1024.0)) + "\n"
-                + "§8  (Estimate covers raw NBT data; Java object overhead is extra)";
+                + "§8  (What the open regions hold: compressed chunks, plus a little still waiting to be packed)";
         ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
         return open;
     }

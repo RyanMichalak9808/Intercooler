@@ -164,8 +164,8 @@ Settings are in `config/intercooler-server.toml`, created on first start. They c
 | `hotDictionary` | `true` | Use the built-in dictionary for those chunks (smaller files). |
 | `coldCompressionLevel` | `19` | zstd level for idle recompression. |
 | `coldWindowLog` | `23` | Caps the cold match window (23 = 8 MB) to keep native memory low. |
-| `coldSegmentMaxMB` | `64` | Most chunk data packed together in one cold part. |
-| `coldStripLight` | `false` | Drop stored light from cold regions for about 40% more savings. |
+| `coldPieceMB` | `4` | Chunk data packed together in one piece of a cold file. Loading a chunk unpacks only its own piece. |
+| `coldStripLight` | `false` | Drop stored light in cold runs you start by command. Saves 20 to 40% more, but the game has to relight every such chunk the first time it loads. |
 | `coldThreads` | `1` | Background threads for idle recompression (1 or 2). |
 | `coldWhilePlaying` | `true` | Pack quiet regions into the cold tier in the background while players are online, instead of only when the server is completely idle. |
 | `coldKeepHotRadius` | `20` | Chunks within this many chunks of a player stay hot when regions are packed (also the default for `/intercooler cold`). |
