@@ -5,6 +5,7 @@
   "plugin": "com.ryanmichalak.intercooler.mixin.voxyserver.VoxyServerMixinPlugin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "ImportSectionStorageMixin",
     "RegionFingerprintMixin",
     "ResumableWorldImporterMixin"
   ],

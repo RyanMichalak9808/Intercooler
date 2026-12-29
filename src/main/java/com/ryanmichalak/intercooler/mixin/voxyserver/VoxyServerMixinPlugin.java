@@ -63,6 +63,7 @@ public final class VoxyServerMixinPlugin implements IMixinConfigPlugin {
                         "java/nio/file/attribute/BasicFileAttributes", "size")
                 && method(storage, "beginImport", "()V") != null
                 && method(storage, "saveImport", "(Z)V") != null
+                && storage.fields.stream().anyMatch(f -> f.name.equals("importing") && f.desc.equals("Ljava/lang/ThreadLocal;"))
                 && method(storage, "endImport", "()V") != null;
     }
 

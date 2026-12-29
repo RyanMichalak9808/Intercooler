@@ -33,7 +33,15 @@ import java.util.function.BooleanSupplier;
  */
 public final class RegionLodImport {
 
-    private static final int CHUNK_DONE = -1;
+    /** Chunks are handed out in squares of 4 x 4, so that most LOD sections are written once instead of per chunk. */
+    private static final int TILE = 4;
+    private static final int TILES = (32 / TILE) * (32 / TILE);
+
+    /** Heap one 32 x 32 x 32 LOD section takes. */
+    private static final long SECTION_BYTES = 256L << 10;
+
+    /** Set on the threads of this import: how many changed sections to collect before writing them. */
+    private static final ThreadLocal<Integer> BATCH = new ThreadLocal<>();
 
     private static final ThreadPoolExecutor POOL = pool();
 
@@ -44,6 +52,14 @@ public final class RegionLodImport {
     private static volatile Calls calls;
 
     private record Job(int index, byte[] nbt) {}
+
+    private static final List<Job> DONE = List.of();
+
+    /** Whether VoxyServer should wait with writing the {@code sections} it has collected on this thread. */
+    public static boolean collectMore(int sections) {
+        Integer batch = BATCH.get();
+        return batch != null && sections < batch;
+    }
 
     private RegionLodImport() {}
 
@@ -81,43 +97,49 @@ public final class RegionLodImport {
 
         int budgetKb = (int) (Math.max(64L << 20, Math.min(256L << 20, HeapGauge.maxHeap() / 24L)) >> 10);
         Semaphore room = new Semaphore(budgetKb);
-        LinkedBlockingQueue<Job> jobs = new LinkedBlockingQueue<>();
+        LinkedBlockingQueue<List<Job>> jobs = new LinkedBlockingQueue<>();
         Object lock = new Object();
         List<Throwable> failures = new ArrayList<>();
         AtomicInteger failed = new AtomicInteger();
 
+        int count = workers(level);
+        int batch = (int) Math.max(64L, Math.min(384L, HeapGauge.maxHeap() / 10L / SECTION_BYTES / count));
         Runnable worker = () -> {
             boolean open = false;
+            BATCH.set(batch);
             try {
                 c.begin.invoke(storage);
                 open = true;
-                for (Job job; (job = jobs.take()).index != CHUNK_DONE; ) {
-                    try {
-                        if (cancelled.getAsBoolean()) continue;
-                        int x = baseX + (job.index & 31);
-                        int z = baseZ + (job.index >> 5);
-                        CompoundTag chunk = NbtIo.read(new DataInputStream(new ByteArrayInputStream(job.nbt)));
-                        if (isFull(chunk)) ChunkRelight.addMissingLight(chunk, hasSky);
-                        if ((boolean) c.importChunk.invoke(importer, chunk, x, z, storage)) {
-                            synchronized (lock) {
-                                int done = chunkDone.getAsInt();
-                                c.onUpdate.invoke(update, done, done);
+                for (List<Job> tile; (tile = jobs.take()) != DONE; ) {
+                    for (Job job : tile) {
+                        try {
+                            if (cancelled.getAsBoolean()) continue;
+                            int x = baseX + (job.index & 31);
+                            int z = baseZ + (job.index >> 5);
+                            CompoundTag chunk = NbtIo.read(new DataInputStream(new ByteArrayInputStream(job.nbt)));
+                            if (isFull(chunk)) ChunkRelight.addMissingLight(chunk, hasSky);
+                            if ((boolean) c.importChunk.invoke(importer, chunk, x, z, storage)) {
+                                synchronized (lock) {
+                                    int done = chunkDone.getAsInt();
+                                    c.onUpdate.invoke(update, done, done);
+                                }
                             }
+                        } catch (Throwable t) {
+                            if (cancelled.getAsBoolean()) continue;
+                            failed.incrementAndGet();
+                            IntercoolerRegions.warn("Could not make LODs for a chunk of {}: {}", file.getFileName(), t.toString());
+                            synchronized (lock) { if (failures.isEmpty()) failures.add(t); }
+                        } finally {
+                            room.release(cost(job, budgetKb));
                         }
-                    } catch (Throwable t) {
-                        if (cancelled.getAsBoolean()) continue;
-                        failed.incrementAndGet();
-                        IntercoolerRegions.warn("Could not make LODs for a chunk of {}: {}", file.getFileName(), t.toString());
-                        synchronized (lock) { if (failures.isEmpty()) failures.add(t); }
-                    } finally {
-                        room.release(cost(job, budgetKb));
                     }
+                    if (!cancelled.getAsBoolean()) c.save.invoke(storage, true);
                 }
-                if (!cancelled.getAsBoolean()) c.save.invoke(storage, true);
             } catch (Throwable t) {
                 synchronized (lock) { failures.add(t); }
                 failed.incrementAndGet();
             } finally {
+                BATCH.remove();
                 if (open) {
                     try {
                         c.end.invoke(storage);
@@ -129,32 +151,50 @@ public final class RegionLodImport {
             }
         };
 
-        int count = workers(level);
         List<Future<?>> running = new ArrayList<>(count);
         for (int i = 0; i < count; i++) running.add(POOL.submit(worker));
         IOException readFailure = null;
+        List<List<Job>> tiles = new ArrayList<>(TILES);
+        for (int i = 0; i < TILES; i++) tiles.add(new ArrayList<>(TILE * TILE));
         try {
             IdleRecompressor.notifyIO(); // keeps automatic cold packing from replacing files meanwhile
             LinearChunkReader.forEachChunk(file, (index, nbt) -> {
                 Job job = new Job(index, nbt);
+                boolean fits = room.tryAcquire(cost(job, budgetKb));
+                if (!fits) handOut(tiles, jobs); // unfinished squares may hold all the room
                 // A worker that died can't give its room back, so look up from the wait now and then.
-                while (!acquire(room, cost(job, budgetKb))) {
+                while (!fits && !acquire(room, cost(job, budgetKb))) {
                     if (cancelled.getAsBoolean()) break;
                     if (running.stream().allMatch(Future::isDone)) throw new IOException("all LOD workers stopped");
                 }
                 if (cancelled.getAsBoolean()) throw new Stopped();
-                jobs.add(job);
+                int t = (index & 31) / TILE + (index >> 5) / TILE * (32 / TILE);
+                List<Job> tile = tiles.get(t);
+                tile.add(job);
+                if (tile.size() == TILE * TILE) {
+                    jobs.add(tile);
+                    tiles.set(t, new ArrayList<>());
+                }
             });
+            handOut(tiles, jobs);
         } catch (Stopped e) {
             // VoxyServer checks for the cancellation itself right after this.
         } catch (IOException | RuntimeException e) {
             readFailure = new IOException("Could not read " + file.getFileName() + ": " + e.getMessage(), e);
         } finally {
-            for (int i = 0; i < count; i++) jobs.add(new Job(CHUNK_DONE, new byte[0]));
+            for (int i = 0; i < count; i++) jobs.add(DONE);
             for (Future<?> f : running) waitFor(f);
         }
         if (readFailure != null) throw readFailure;
         if (failed.get() > 0) throw new IOException(failed.get() + " chunk(s) of " + file.getFileName() + " failed", failures.getFirst());
+    }
+
+    private static void handOut(List<List<Job>> tiles, LinkedBlockingQueue<List<Job>> jobs) {
+        for (int i = 0; i < tiles.size(); i++) {
+            if (tiles.get(i).isEmpty()) continue;
+            jobs.add(tiles.get(i));
+            tiles.set(i, new ArrayList<>(TILE * TILE));
+        }
     }
 
     private static final class Stopped extends IOException {
