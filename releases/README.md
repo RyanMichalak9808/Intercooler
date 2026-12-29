@@ -28,7 +28,7 @@ Changes since 1.1.0, all about playing on a big pregenerated world:
 - Backups of a region file are now a plain copy instead of being compressed again at zstd level 22.
 - Fixed: a region closed at the wrong moment could report a chunk as missing, or be saved with only the newest chunk in it.
 
-Measured on a scale 3 Terrain Diffusion world of 16,129 chunks, packed cold without light, with force-loaded chunks moving across it on a 4-core server with ZGC: 2,712 MB of memory in use after a full cleanup with 1.1.0, 942 MB with 1.2.0.
+Measured on a scale 3 Terrain Diffusion world of 16,129 chunks, packed cold without light, with force-loaded chunks moving across it on a 4-core server with ZGC: live byte arrays on the heap (mostly region data) took 1,509 MB with 1.1.0 and 231 MB with 1.2.0. Chunks loaded about equally fast there, because 5 GB of heap was enough for both.
 
 The file format is unchanged: 1.0.3 and newer can read what 1.2.0 writes.
 
