@@ -25,7 +25,7 @@ Changes since 1.3.0, all about `/voxyserver import existing`:
 
 - **About twice as fast.** Neighbouring chunks are now imported together, so each LOD section is written once or twice instead of once per chunk.
 
-Measured on a scale 3 Terrain Diffusion world on a 4-core server with VoxyServer 1.2.5: 2,601 chunks in 14 seconds right after the start (30 with 1.3.0) and 11 once warmed up (16 with 1.3.0). LOD files take about 17 KB per chunk at that scale, several times more than the packed chunks. Light worked out for chunks packed without it was compared with the game's own light on 345 of those chunks: in shaded places sky light was within 2 levels of the original in 99.5% of blocks, block light in 92%, with the differences next to chunk borders.
+Measured on a scale 3 Terrain Diffusion world on a 4-core server with VoxyServer 1.2.5: 2,601 chunks in 14 seconds right after the start (30 with 1.3.0) and 11 once warmed up (16 with 1.3.0). LOD files take about 14 KB per chunk at that scale, several times more than the packed chunks. Light worked out for chunks packed without it was compared with the game's own light on 345 of those chunks: in shaded places sky light was within 2 levels of the original in 99.5% of blocks, block light in 92%, with the differences next to chunk borders.
 
 The file format is unchanged: 1.0.3 and newer can read what 1.3.1 writes.
 
