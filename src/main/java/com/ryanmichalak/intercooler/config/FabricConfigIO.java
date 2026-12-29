@@ -165,6 +165,9 @@ public final class FabricConfigIO {
         addInt(lines, "coldThreads", config.coldThreads,
                 "Low-priority threads for cold recompression. Range: 1-2.",
                 "Default = 1");
+        addInt(lines, "coldFullSpeedThreads", config.coldFullSpeedThreads,
+                "Region files packed at once when a run is started by command and nobody is online.",
+                "0 = all CPU cores but one, 1 = one at a time. Range: 0-32. Default = 0");
         addBool(lines, "coldWhilePlaying", config.coldWhilePlaying,
                 "Pack quiet regions into the cold tier in the background while players are online,",
                 "instead of only after the whole server has had no chunk activity for idleThresholdMinutes.",
@@ -228,6 +231,7 @@ public final class FabricConfigIO {
                     case "coldCompressionLevel" -> config.coldCompressionLevel = parseInt(key, value, config.coldCompressionLevel);
                     case "coldStripLight" -> config.coldStripLight = parseBoolean(key, value, config.coldStripLight);
                     case "coldThreads" -> config.coldThreads = parseInt(key, value, config.coldThreads);
+                    case "coldFullSpeedThreads" -> config.coldFullSpeedThreads = parseInt(key, value, config.coldFullSpeedThreads);
                     case "coldWindowLog" -> config.coldWindowLog = parseInt(key, value, config.coldWindowLog);
                     case "coldSegmentMaxMB" -> config.coldSegmentMaxMB = parseInt(key, value, config.coldSegmentMaxMB);
                     case "coldWhilePlaying" -> config.coldWhilePlaying = parseBoolean(key, value, config.coldWhilePlaying);

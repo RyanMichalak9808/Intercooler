@@ -43,6 +43,12 @@ public class FabricIntercoolerConfig {
     public int coldThreads = 1;
 
     /**
+     * Threads for a cold run started by a command while nobody is online (0 to 32).
+     * 0 = all CPU cores but one.
+     */
+    public int coldFullSpeedThreads = 0;
+
+    /**
      * Pack quiet regions into the cold tier in the background while players are
      * online, instead of only after the whole server has been idle. Chunks near a
      * player are left hot.
@@ -127,6 +133,7 @@ public class FabricIntercoolerConfig {
         compressionLevel     = clamp(compressionLevel,     1,  22);
         coldCompressionLevel = clamp(coldCompressionLevel, 1,  22);
         coldThreads          = clamp(coldThreads,          1,  2);
+        coldFullSpeedThreads = clamp(coldFullSpeedThreads, 0, 32);
         coldWindowLog        = coldWindowLog == 0 ? 0 : clamp(coldWindowLog, 20, 27);
         coldSegmentMaxMB     = clamp(coldSegmentMaxMB,     8,  512);
         coldKeepHotRadius    = clamp(coldKeepHotRadius,    0,  256);

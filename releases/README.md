@@ -4,7 +4,8 @@ Each release has its own folder. Inside it, a build that has several files (jar 
 
 Only the current release sits at the top of this folder. Every older release is in [`archived releases/`](archived%20releases/).
 
-- [`1.0.7/`](1.0.7/): Minecraft 26.1 to 26.4.1, one jar in `1.0.7/26.1-26.4/` (current)
+- [`1.1.0/`](1.1.0/): Minecraft 26.1 to 26.4.1, one jar in `1.1.0/26.1-26.4/` (current)
+- [`archived releases/1.0.7/`](archived%20releases/1.0.7/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.0.6/`](archived%20releases/1.0.6/): Minecraft 26.3
 - [`archived releases/1.0.5/`](archived%20releases/1.0.5/): Minecraft 26.3
 - [`archived releases/1.0.4/`](archived%20releases/1.0.4/): Minecraft 26.3
@@ -13,9 +14,23 @@ Only the current release sits at the top of this folder. Every older release is 
 - [`archived releases/1.0.1/`](archived%20releases/1.0.1/): Minecraft 26.3
 - [`archived releases/1.0.0/`](archived%20releases/1.0.0/): Minecraft 26.3
 
-## 1.0.7 – One Jar, for Minecraft 26.1 to 26.4.1 (current)
+## 1.1.0 – Full Throttle, for Minecraft 26.1 to 26.4.1 (current)
 
-Download [`intercooler-1.0.7.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.7/26.1-26.4/intercooler-1.0.7.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.7.txt`](1.0.7/26.1-26.4/SHA256SUMS-1.0.7.txt).
+Download [`intercooler-1.1.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.1.0/26.1-26.4/intercooler-1.1.0.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.1.0.txt`](1.1.0/26.1-26.4/SHA256SUMS-1.1.0.txt).
+
+Changes since 1.0.7, all about packing a world faster:
+
+- **No waiting.** A run you start by command (`/intercooler afk-compress zstd start` or `/intercooler cold`) no longer pauses 3 seconds after every file while nobody is online.
+- **All cores but one.** Such a run packs several files at once instead of one, as many as fit in the free heap. New setting `coldFullSpeedThreads` (0 = all CPU cores but one).
+- When a player joins, or Chunky or Distant Horizons pregen starts, the run drops back to the old gentle pace from the next file on. Automatic runs always keep that pace.
+- **Faster compression at levels 17 to 19** (19 is the default): zstd now works with small tables that fit in the CPU cache. Levels 20 to 22 are unchanged.
+- `/intercooler afk-compress` shows percent done, how many files are being packed at once and roughly how much time is left.
+
+The file format is unchanged: 1.0.7 can read what 1.1.0 packs, and files that are already packed stay as they are.
+
+## 1.0.7 – One Jar, for Minecraft 26.1 to 26.4.1
+
+Download [`intercooler-1.0.7.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.0.7/26.1-26.4/intercooler-1.0.7.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.0.7.txt`](archived%20releases/1.0.7/26.1-26.4/SHA256SUMS-1.0.7.txt).
 
 Changes since 1.0.6:
 

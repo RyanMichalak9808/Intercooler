@@ -690,8 +690,14 @@ public final class IntercoolerCommandRegistrar {
                     : IdleRecompressor.isBackground() ? "background, players online" : "auto";
             String radius = IdleRecompressor.keepHotRadius() >= 0
                     ? ", keeping " + IdleRecompressor.keepHotRadius() + " chunks around players hot" : "";
+            int percent = IdleRecompressor.progressPercent();
+            long leftMs = IdleRecompressor.remainingMs();
+            String progress = percent < 0 ? "" : "Progress: §f" + percent + "%§a of " + IdleRecompressor.filesToDo()
+                    + " files, " + IdleRecompressor.activeJobs() + " at once"
+                    + (leftMs >= 0L ? ", about §f" + fmtDuration(leftMs) + "§a left. " : ". ");
             status = "§a[Intercooler] Recompression running (" + mode + radius + ", target: "
                     + IdleRecompressor.lastTargetDescription() + "). "
+                    + progress
                     + "Scanned: §f" + IdleRecompressor.filesScanned()
                     + "§a  Upgraded: §f" + IdleRecompressor.filesRecompressed()
                     + "§a  Already optimal: §f" + IdleRecompressor.filesAlreadyOptimal()

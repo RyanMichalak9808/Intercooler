@@ -50,6 +50,7 @@ public final class IntercoolerConfig {
     private static volatile int     coldSegmentMaxMB = 64;
     private static volatile boolean coldStripLight = false;
     private static volatile int     coldThreads = 1;
+    private static volatile int     coldFullSpeedThreads = 0;
     private static volatile boolean coldWhilePlaying = true;
     private static volatile int     coldKeepHotRadius = 20;
     private static volatile int     coldRegionQuietMinutes = 10;
@@ -86,6 +87,9 @@ public final class IntercoolerConfig {
     public static int     getColdCompressionLevel()       { return coldCompressionLevel; }
     public static boolean isColdStripLight()              { return coldStripLight; }
     public static int     getColdThreads()                { return coldThreads; }
+    /** Threads for a run started by hand with nobody online; 0 = all CPU cores but one. */
+    public static int     getColdFullSpeedThreads()       { return coldFullSpeedThreads; }
+    public static void    setColdFullSpeedThreads(int n)  { coldFullSpeedThreads = Math.max(0, Math.min(32, n)); }
     public static int     getColdWindowLog()              { return coldWindowLog; }
     public static int     getColdSegmentMaxMB()           { return coldSegmentMaxMB; }
     public static boolean isColdWhilePlaying()            { return coldWhilePlaying; }

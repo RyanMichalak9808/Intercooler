@@ -15,8 +15,9 @@ import java.util.Comparator;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.*;
 import java.util.stream.Stream;
 import java.util.zip.CRC32;
@@ -71,42 +72,64 @@ public final class IdleRecompressor {
     private static volatile CompressionAlgorithm.Algorithm MANUAL_ALGORITHM = CompressionAlgorithm.Algorithm.ZSTD;
     private static final long CHECK_INTERVAL_MS = 60L * 1_000L;  // poll every minute
     private static final long IO_NOTIFY_INTERVAL_MS = 250L;
-    /** Pause between files - keeps disk load low during recompression. */
+    /** Pause between files - keeps disk load low during recompression. Full-speed runs skip it. */
     private static final long FILE_DELAY_MS     = 3_000L;
     /** Pause when JVM heap headroom falls below the configured safety threshold. */
     private static final long LOW_RAM_BACKOFF_MS = 3L * 60L * 1_000L;
+    /** The same pause in a full-speed run, where the other jobs give their memory back within seconds. */
+    private static final long LOW_RAM_BACKOFF_FAST_MS = 5_000L;
     private static final long DECISION_LOG_MIN_INTERVAL_MS = 5L * 60L * 1_000L;
 
     // Region folders registered as each RegionFileStorage opens.
     private static final Set<Path> KNOWN_FOLDERS = ConcurrentHashMap.newKeySet();
 
-    // How many region files may compress concurrently. Kept small and
-    // hardcoded rather than config-driven - Brotli quality 11 is CPU-heavy
-    // per file, and this pool only ever runs during otherwise-idle periods
-    // (gated by StoragePolicyManager.maintenanceBudgetFiles()/quietness)
-    // anyway.
     /** Max heaps below this count as "small": one recompress worker and no persistent backup buffers. */
     private static final long SMALL_HEAP_BYTES = 1536L * 1024L * 1024L;
     private static final boolean SMALL_HEAP = Runtime.getRuntime().maxMemory() < SMALL_HEAP_BYTES;
-    private static final int PARALLEL_RECOMPRESS_SLOTS = SMALL_HEAP ? 1 : 2;
+    /** Most region files packed at once at the normal pace (config coldThreads picks 1 or 2). */
+    private static final int NORMAL_MAX_THREADS = SMALL_HEAP ? 1 : 2;
+    /** Hard cap for full-speed runs. */
+    private static final int FULL_SPEED_MAX_THREADS = 32;
 
     private static volatile ExecutorService recompressExecutor = createRecompressExecutor();
-    private static final Semaphore RECOMPRESS_SLOTS = new Semaphore(PARALLEL_RECOMPRESS_SLOTS);
+    private static final ColdGate GATE = new ColdGate();
+    /** Lowered when a job of the current full-speed run did not fit in memory. */
+    private static volatile int fullSpeedCeiling = FULL_SPEED_MAX_THREADS;
 
-    /** Each job takes enough permits that at most config coldThreads (1-2) jobs run at once. */
-    private static int permitsPerJob() {
-        int threads = Math.max(1, Math.min(PARALLEL_RECOMPRESS_SLOTS,
-                com.ryanmichalak.intercooler.config.IntercoolerConfig.getColdThreads()));
-        return PARALLEL_RECOMPRESS_SLOTS / threads;
+    /**
+     * True while a run somebody started by hand has the server to itself: nobody online and
+     * no pregeneration running. Such a run does not pause between files and uses most CPU
+     * cores. Checked again for every file, so the run slows down as soon as a player joins.
+     */
+    static boolean isFullSpeed() {
+        return IS_MANUAL.get() && !com.ryanmichalak.intercooler.PlayerProximity.anyPlayerOnline()
+                && !DHPregenMonitor.isPregenActive();
+    }
+
+    /** Region files that may be packed at once right now. */
+    static int threadLimit() {
+        if (!isFullSpeed()) return Math.max(1, Math.min(NORMAL_MAX_THREADS, IntercoolerConfig.getColdThreads()));
+        return Math.max(1, Math.min(fullSpeedCeiling, fullSpeedThreads(IntercoolerConfig.getColdFullSpeedThreads(),
+                Runtime.getRuntime().availableProcessors(), SMALL_HEAP)));
+    }
+
+    /** Config value, or one less than the CPU has cores when it is 0 (automatic). */
+    static int fullSpeedThreads(int configured, int cores, boolean smallHeap) {
+        if (smallHeap) return 1;
+        return Math.max(1, Math.min(FULL_SPEED_MAX_THREADS, configured > 0 ? configured : cores - 1));
     }
 
     private static ExecutorService createRecompressExecutor() {
-        return Executors.newFixedThreadPool(PARALLEL_RECOMPRESS_SLOTS, r -> {
+        // GATE limits how many jobs run; idle threads end after a while, which frees their read buffers.
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(FULL_SPEED_MAX_THREADS, FULL_SPEED_MAX_THREADS,
+                30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
             Thread t = new Thread(r, "intercooler-cold-worker");
             t.setDaemon(true);
             t.setPriority(Thread.MIN_PRIORITY + 1);
             return t;
         });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
     }
 
     private static synchronized ExecutorService getRecompressExecutor() {
@@ -151,6 +174,13 @@ public final class IdleRecompressor {
     private static final AtomicLong    CHUNKS_PACKED = new AtomicLong(0);
     private static final AtomicLong    CHUNKS_KEPT_HOT = new AtomicLong(0);
     private static final java.util.Queue<Path> UNSTABLE_FILES = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /** Files of a full-speed run that did not fit in memory next to the others; tried again one at a time. */
+    private static final java.util.Queue<Path> LOW_MEMORY_FILES = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    // Progress of a manual run, in bytes of region files that need packing (0 = unknown).
+    private static final AtomicLong    BYTES_TO_DO        = new AtomicLong(0);
+    private static final AtomicLong    BYTES_DONE         = new AtomicLong(0);
+    private static final AtomicInteger FILES_TO_DO        = new AtomicInteger(0);
+    private static volatile long       progressStartNs    = 0L;
     /** Set when a cold job ran out of memory; the run stops and auto runs wait a while. */
     private static volatile long outOfMemoryBackoffUntilMs = 0L;
     private static final long OOM_BACKOFF_MS = 30L * 60L * 1_000L;
@@ -322,6 +352,23 @@ public final class IdleRecompressor {
     public static int     filesAlreadyOptimal() { return FILES_ALREADY_OPTIMAL.get(); }
     public static int     filesUnstableSkipped() { return FILES_UNSTABLE_SKIPPED.get(); }
     public static int     lowRamPauses()      { return LOW_RAM_PAUSES.get(); }
+    /** Region files being packed right now. */
+    public static int     activeJobs()        { return GATE.running(); }
+    /** Region files the current manual run set out to pack, 0 if not known. */
+    public static int     filesToDo()         { return FILES_TO_DO.get(); }
+    /** Percent of the bytes the current manual run has worked through, -1 if not known. */
+    public static int     progressPercent()   {
+        long total = BYTES_TO_DO.get();
+        return total <= 0L ? -1 : (int) Math.min(100L, BYTES_DONE.get() * 100L / total);
+    }
+    /** Estimated time left of the current manual run, -1 while there is too little to go on. */
+    public static long    remainingMs()       {
+        return remainingMs(BYTES_DONE.get(), BYTES_TO_DO.get(), (System.nanoTime() - progressStartNs) / 1_000_000L);
+    }
+    static long remainingMs(long done, long total, long elapsedMs) {
+        if (total <= 0L || done <= 0L || done < total / 100L || elapsedMs < 5_000L) return -1L;
+        return (long) (elapsedMs * ((double) Math.max(0L, total - done) / done));
+    }
     public static long    idleThresholdMs()   { return IntercoolerConfig.getIdleThresholdMinutes() * 60_000L; }
     public static long    idleRemainingMs() {
         if (!IntercoolerConfig.isAutoRecompressEnabled()) return 0L;
@@ -376,6 +423,11 @@ public final class IdleRecompressor {
         CHUNKS_PACKED.set(0);
         CHUNKS_KEPT_HOT.set(0);
         UNSTABLE_FILES.clear();
+        LOW_MEMORY_FILES.clear();
+        fullSpeedCeiling = FULL_SPEED_MAX_THREADS;
+        BYTES_TO_DO.set(0);
+        BYTES_DONE.set(0);
+        FILES_TO_DO.set(0);
         BYTES_SAVED.set(0);
         LAST_DECISION_LOG_MS.set(0L);
         lastDecisionAtMs = 0L;
@@ -471,6 +523,13 @@ public final class IdleRecompressor {
         final int keepHotRadius = runKeepHotRadius;
         final int targetColdLevelByte = CompressionAlgorithm.encodeZstd(IntercoolerConfig.getColdCompressionLevel()) & 0xFF;
         final long quietMs = IntercoolerConfig.getColdRegionQuietMinutes() * 60_000L;
+        if (manual) {
+            measureWork(dimensionFilter, keepHotRadius, targetColdLevelByte);
+            if (isFullSpeed()) {
+                IntercoolerRuntime.LOGGER.info("[Intercooler] Nobody is online: packing at full speed, up to {} files at once, "
+                        + "{} files ({} MB) to do.", threadLimit(), FILES_TO_DO.get(), HeapGauge.mb(BYTES_TO_DO.get()));
+            }
+        }
         for (Path folder : KNOWN_FOLDERS) {
             if (Thread.currentThread().isInterrupted()) return;
             if (!Files.isDirectory(folder)) continue;
@@ -529,8 +588,9 @@ public final class IdleRecompressor {
                 if (!submitFile(p, targetAlgorithm, targetLevelOrQuality, keepHotRadius)) return;
 
                 // Small pause between KICKING OFF files (not between completions) -
-                // keeps disk/CPU ramp-up gentler even with several files now
-                // compressing concurrently.
+                // keeps disk/CPU load gentle for the people playing. With nobody online
+                // there is nobody to be gentle to.
+                if (isFullSpeed()) continue;
                 try {
                     Thread.sleep(FILE_DELAY_MS);
                 } catch (InterruptedException e) {
@@ -547,6 +607,20 @@ public final class IdleRecompressor {
         // since those paths mean "stop now", and the counters are cumulative and
         // will read correctly on the next status check regardless.
         if (!awaitInFlight()) return;
+
+        // Files that did not fit in memory next to the others get the heap to themselves.
+        if (!LOW_MEMORY_FILES.isEmpty()) {
+            java.util.List<Path> retry = new java.util.ArrayList<>(LOW_MEMORY_FILES);
+            LOW_MEMORY_FILES.clear();
+            fullSpeedCeiling = 1;
+            for (Path p : retry) {
+                if (Thread.currentThread().isInterrupted()) return;
+                LOW_MEMORY_SKIPS.decrementAndGet();
+                FILES_SCANNED.decrementAndGet();
+                if (!submitFile(p, targetAlgorithm, targetLevelOrQuality, keepHotRadius)) return;
+            }
+            if (!awaitInFlight()) return;
+        }
 
         // A manual run retries, once, the regions that were being saved when it reached them.
         if (manual && !UNSTABLE_FILES.isEmpty()) {
@@ -567,10 +641,48 @@ public final class IdleRecompressor {
         }
     }
 
+    /** Adds up the files a manual run will pack, for the progress line. Reads headers only. */
+    private static void measureWork(Path dimensionFilter, int keepHotRadius, int targetColdLevelByte) {
+        long bytes = 0L;
+        int count = 0;
+        for (Path folder : KNOWN_FOLDERS) {
+            if (Thread.currentThread().isInterrupted()) return;
+            if (!Files.isDirectory(folder)) continue;
+            if (dimensionFilter != null && !folder.toAbsolutePath().normalize()
+                    .startsWith(dimensionFilter.toAbsolutePath().normalize())) {
+                continue;
+            }
+            try (Stream<Path> s = Files.list(folder)) {
+                for (Path p : (Iterable<Path>) s::iterator) {
+                    if (!p.getFileName().toString().endsWith(".linear") || !Files.isRegularFile(p)) continue;
+                    if (!needsColdWork(p, keepHotMaskFor(p, keepHotRadius), targetColdLevelByte)) continue;
+                    bytes += Files.size(p);
+                    count++;
+                }
+            } catch (IOException | java.io.UncheckedIOException e) {
+                IntercoolerRuntime.LOGGER.debug("[Intercooler] Cannot measure {}: {}", folder, e.toString());
+            }
+        }
+        FILES_TO_DO.set(count);
+        BYTES_TO_DO.set(bytes);
+        progressStartNs = System.nanoTime();
+    }
+
+    /** Heap one file will roughly take while it is packed, from its header alone. */
+    private static long estimateHeapNeed(Path file, long fileBytes) {
+        long raw = fileBytes * 8L; // legacy files and unreadable headers
+        try {
+            RegionTierScanner.ChunkTable t = RegionTierScanner.chunkTable(file);
+            if (t.ic()) raw = t.rawBytes();
+        } catch (IOException ignored) {
+            // The job itself reports files it cannot read.
+        }
+        return coldHeapNeed(raw, coldPartBudgetBytes()) + fileBytes;
+    }
+
     private static boolean awaitInFlight() {
         try {
-            RECOMPRESS_SLOTS.acquire(PARALLEL_RECOMPRESS_SLOTS);
-            RECOMPRESS_SLOTS.release(PARALLEL_RECOMPRESS_SLOTS);
+            GATE.awaitIdle();
             return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -622,9 +734,16 @@ public final class IdleRecompressor {
     /** Queues one file on the cold workers; false if the run was interrupted while waiting for a slot. */
     private static boolean submitFile(Path p, CompressionAlgorithm.Algorithm targetAlgorithm,
                                       int targetLevelOrQuality, int keepHotRadius) {
-        final int permits = permitsPerJob();
+        long size = 0L;
         try {
-            RECOMPRESS_SLOTS.acquire(permits);
+            size = Files.size(p);
+        } catch (IOException ignored) {
+            // Gone since it was listed; the job below reports it.
+        }
+        final long fileBytes = size;
+        final long need = estimateHeapNeed(p, fileBytes);
+        try {
+            GATE.acquire(IdleRecompressor::threadLimit, need, IdleRecompressor::coldUsableHeap);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
@@ -656,7 +775,13 @@ public final class IdleRecompressor {
                         noteDecision("hot region skipped", "file=" + p.getFileName(), false);
                     }
                     case NO_SIZE_GAIN -> FILES_NO_SIZE_GAIN.incrementAndGet();
-                    case LOW_MEMORY_SKIPPED -> LOW_MEMORY_SKIPS.incrementAndGet();
+                    case LOW_MEMORY_SKIPPED -> {
+                        LOW_MEMORY_SKIPS.incrementAndGet();
+                        if (GATE.running() > 1) {
+                            fullSpeedCeiling = Math.max(1, Math.min(fullSpeedCeiling, GATE.running() - 1));
+                            LOW_MEMORY_FILES.add(p);
+                        }
+                    }
                 }
             } catch (InterruptedException e) {
                 // awaitHeapHeadroom's Thread.sleep, inside recompressFile, was
@@ -686,7 +811,8 @@ public final class IdleRecompressor {
                 IntercoolerRuntime.LOGGER.warn("[Intercooler] Recompression failed for {} and was skipped "
                         + "(the file was left as it was).", p.getFileName(), t);
             } finally {
-                RECOMPRESS_SLOTS.release(permits);
+                BYTES_DONE.addAndGet(fileBytes);
+                GATE.release(need);
             }
         });
         return true;
@@ -767,14 +893,21 @@ public final class IdleRecompressor {
 
     private static void awaitHeapHeadroom(Path path) throws InterruptedException {
         int thresholdPercent = IntercoolerConfig.getRecompressMinFreeRamPercent();
+        boolean counted = false;
         while (availableHeapPercent() < thresholdPercent) {
+            boolean fast = isFullSpeed();
+            if (fast && counted) {
+                Thread.sleep(LOW_RAM_BACKOFF_FAST_MS);
+                continue;
+            }
+            counted = true;
             LOW_RAM_PAUSES.incrementAndGet();
             noteDecision("low RAM pause",
                     "file=" + path.getFileName() + " free=" + availableHeapPercent() + "%", true);
             IntercoolerRuntime.LOGGER.info(
                     "[Intercooler] Pausing recompression for {} because JVM heap headroom is {}% (< {}%).",
                     path.getFileName(), availableHeapPercent(), thresholdPercent);
-            Thread.sleep(LOW_RAM_BACKOFF_MS);
+            Thread.sleep(fast ? LOW_RAM_BACKOFF_FAST_MS : LOW_RAM_BACKOFF_MS);
         }
     }
 

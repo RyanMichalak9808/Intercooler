@@ -64,6 +64,15 @@ public final class ZstdSupport {
         return bridge().compressStreamBounded(dst, dstOff, dstLen, src, srcOff, srcLen, level, windowLog, sliceBytes);
     }
 
+    /**
+     * Cold compression at levels 17 to 19 uses match tables of 2^20 entries (about 8 MB in total)
+     * and a shorter search instead of zstd's own tables (about 80 MB at level 19). They stay mostly in the
+     * CPU cache, which matters most with several files in flight. Levels 20 to 22 keep zstd's
+     * own settings, for the smallest files. Any zstd decoder reads the result.
+     */
+    static final int COLD_TUNED_MIN_LEVEL = 17, COLD_TUNED_MAX_LEVEL = 19;
+    static final int COLD_TABLE_LOG = 20, COLD_SEARCH_LOG = 5;
+
     /** Smallest and largest window logs accepted for cold compression. */
     static final int MIN_WINDOW_LOG = 20, MAX_WINDOW_LOG = 27;
 
@@ -695,6 +704,7 @@ public final class ZstdSupport {
                         compressCtxSetWindowLogHandle.invokeExact(ctx,
                                 Math.max(MIN_WINDOW_LOG, Math.min(MAX_WINDOW_LOG, windowLog)));
                     }
+                    if (level >= COLD_TUNED_MIN_LEVEL && level <= COLD_TUNED_MAX_LEVEL) tuneColdSearch(ctx);
                 } catch (Throwable t) {
                     throw wrap("setLevel/setWindowLog", t);
                 }
@@ -715,6 +725,18 @@ public final class ZstdSupport {
                 } catch (Throwable t) {
                     IntercoolerRuntime.LOGGER.debug("[Intercooler] Could not free zstd context: {}", t.toString());
                 }
+            }
+        }
+
+        /** Shrinks the match finder's tables; see {@link #COLD_TABLE_LOG}. Skipped if zstd-jni lacks the setters. */
+        private static void tuneColdSearch(Object ctx) {
+            try {
+                Class<?> c = ctx.getClass();
+                c.getMethod("setChainLog", int.class).invoke(ctx, COLD_TABLE_LOG);
+                c.getMethod("setHashLog", int.class).invoke(ctx, COLD_TABLE_LOG);
+                c.getMethod("setSearchLog", int.class).invoke(ctx, COLD_SEARCH_LOG);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                IntercoolerRuntime.LOGGER.debug("[Intercooler] Cold search tuning unavailable: {}", e.toString());
             }
         }
 

@@ -21,11 +21,12 @@ only the chunks that changed since the last save are compressed again. Everythin
 as is, so a save is cheap even for a region that has been loaded for hours.
 
 **Cold tier (idle recompression).** When the server is idle, or when you run
-`/intercooler afk-compress zstd start`, whole regions are rewritten on 1 to 2 low-priority
-threads. Chunk NBT is split into columns (block palettes, packed block data unpacked to bytes,
+`/intercooler afk-compress zstd start`, whole regions are rewritten on low-priority threads: 1 or 2
+while people play or the run started by itself, and all CPU cores but one, without pauses, when you
+start the run by command and nobody is online. Chunk NBT is split into columns (block palettes, packed block data unpacked to bytes,
 light nibbles, heightmaps, entity fields and so on), palettes are shared across the region, and
-the result is compressed with zstd 19 (window capped at 8 MB, so a cold thread uses about
-200 MB of native memory instead of about 1 GB at level 22). Very tall regions, such as Terrain
+the result is compressed with zstd 19 (window capped at 8 MB and small match tables, so a cold
+thread uses little native memory instead of about 1 GB at level 22). Very tall regions, such as Terrain
 Diffusion at large scales, are packed in parts of at most 64 MB of chunk data, so packing or loading
 one never needs more than a few hundred MB of heap. A region is skipped for that run, not forced,
 when the heap does not have room for it. The transform is byte-exact and every cold region is
@@ -136,6 +137,7 @@ and generation MSPT was the same as Anvil (P99 13.7 ms vs 20.9 ms). Reloading th
 | `coldSegmentMaxMB`     | 64      | most chunk data packed together in one cold part      |
 | `coldStripLight`       | false   | drop stored light from cold regions                   |
 | `coldThreads`          | 1       | cold recompression threads (1–2), low priority        |
+| `coldFullSpeedThreads` | 0       | files packed at once when a run is started by command and nobody is online; 0 = all CPU cores but one |
 | `coldWhilePlaying`     | true    | pack quiet regions cold in the background while players are online |
 | `coldKeepHotRadius`    | 20      | chunks within this many chunks of a player stay hot when packing |
 | `coldRegionQuietMinutes` | 10    | while players are online, only regions unwritten this long are packed |
@@ -153,7 +155,7 @@ is not packed only to be rewritten a minute later. `/intercooler cold stop` stop
 
 ## Installing and removing
 
-Download [`intercooler-1.0.7.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.0.7/26.1-26.4/intercooler-1.0.7.jar)
+Download [`intercooler-1.1.0.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.1.0/26.1-26.4/intercooler-1.1.0.jar)
 (9 MB, Minecraft 26.1 to 26.4.1, Fabric Loader 0.20.1+, Fabric API, Java 25). Checksums are in
 [`releases/`](releases/), which holds only the current version; older builds are in
 [`releases/archived releases/`](releases/archived%20releases/).

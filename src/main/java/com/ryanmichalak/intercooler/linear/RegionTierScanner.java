@@ -285,7 +285,8 @@ public final class RegionTierScanner {
      * {@code ic} false means a legacy .linear file; {@code hot} holds the chunks
      * stored as hot frames; {@code present} every chunk the file holds.
      */
-    record ChunkTable(boolean ic, int tier, int levelByte, java.util.BitSet hot, java.util.BitSet present) {}
+    record ChunkTable(boolean ic, int tier, int levelByte, java.util.BitSet hot, java.util.BitSet present,
+                      long rawBytes) {}
 
     /** Reads only the 32-byte header and the Intercooler chunk table. */
     static ChunkTable chunkTable(Path file) throws IOException {
@@ -293,13 +294,13 @@ public final class RegionTierScanner {
             long size = ch.size();
             java.util.BitSet hot = new java.util.BitSet(IcRegionCodec.CHUNKS);
             java.util.BitSet present = new java.util.BitSet(IcRegionCodec.CHUNKS);
-            if (size < 40) return new ChunkTable(false, 0, 0, hot, present);
+            if (size < 40) return new ChunkTable(false, 0, 0, hot, present, 0L);
             ByteBuffer head = readAt(ch, 0, 32);
             head.getLong();
             byte version = head.get();
             head.getLong();
             int levelByte = head.get() & 0xFF;
-            if (version != IcRegionCodec.IC_VERSION) return new ChunkTable(false, 0, levelByte, hot, present);
+            if (version != IcRegionCodec.IC_VERSION) return new ChunkTable(false, 0, levelByte, hot, present, 0L);
             long pos = 32;
             ByteBuffer pre = readAt(ch, pos, 7);
             int tier = pre.get() & 0xFF;
@@ -314,11 +315,12 @@ public final class RegionTierScanner {
             }
             int tableMax = (int) Math.min(IcRegionCodec.CHUNKS * 13L, size - pos);
             ByteBuffer table = readAt(ch, pos, tableMax);
+            long raw = 0L;
             for (int i = 0; i < IcRegionCodec.CHUNKS; i++) {
                 int loc = table.get() & 0xFF;
                 if (loc == IcRegionCodec.LOC_NONE) continue;
                 if (loc > IcRegionCodec.LOC_FRAME) throw new IOException("bad chunk location");
-                table.getInt();
+                raw += Math.max(0, table.getInt());
                 table.getInt();
                 present.set(i);
                 if (loc == IcRegionCodec.LOC_FRAME) {
@@ -326,7 +328,7 @@ public final class RegionTierScanner {
                     table.getInt();
                 }
             }
-            return new ChunkTable(true, tier, levelByte, hot, present);
+            return new ChunkTable(true, tier, levelByte, hot, present, raw);
         } catch (java.nio.BufferUnderflowException e) {
             throw new IOException("truncated header", e);
         }
