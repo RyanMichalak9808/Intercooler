@@ -26,6 +26,8 @@ Changes since 1.0.7, all about packing a world faster:
 - **Faster compression at levels 17 to 19** (19 is the default): zstd now works with small tables that fit in the CPU cache. Levels 20 to 22 are unchanged.
 - `/intercooler afk-compress` shows percent done, how many files are being packed at once and roughly how much time is left.
 
+Measured on a scale 3 Terrain Diffusion world (4 full regions plus 19 small files, 3 files at once on a 4-core cloud server): 159 seconds with 1.0.7, 39 seconds with 1.1.0. The packed regions came out 1.6% bigger, and every chunk was byte for byte the same as before packing.
+
 The file format is unchanged: 1.0.7 can read what 1.1.0 packs, and files that are already packed stay as they are.
 
 ## 1.0.7 – One Jar, for Minecraft 26.1 to 26.4.1

@@ -366,7 +366,7 @@ public final class IdleRecompressor {
         return remainingMs(BYTES_DONE.get(), BYTES_TO_DO.get(), (System.nanoTime() - progressStartNs) / 1_000_000L);
     }
     static long remainingMs(long done, long total, long elapsedMs) {
-        if (total <= 0L || done <= 0L || done < total / 100L || elapsedMs < 5_000L) return -1L;
+        if (total <= 0L || done <= 0L || done < total / 20L || elapsedMs < 15_000L) return -1L;
         return (long) (elapsedMs * ((double) Math.max(0L, total - done) / done));
     }
     public static long    idleThresholdMs()   { return IntercoolerConfig.getIdleThresholdMinutes() * 60_000L; }

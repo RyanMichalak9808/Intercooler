@@ -75,7 +75,7 @@ class ColdGateTest {
     @Test
     void timeLeft() {
         assertEquals(-1, IdleRecompressor.remainingMs(0, 100, 10_000));
-        assertEquals(-1, IdleRecompressor.remainingMs(50, 100, 1_000));
-        assertEquals(30_000, IdleRecompressor.remainingMs(25, 100, 10_000));
+        assertEquals(-1, IdleRecompressor.remainingMs(3, 100, 60_000));
+        assertEquals(60_000, IdleRecompressor.remainingMs(25, 100, 20_000));
     }
 }
