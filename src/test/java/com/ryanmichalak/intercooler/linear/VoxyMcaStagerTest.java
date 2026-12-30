@@ -226,4 +226,41 @@ class VoxyMcaStagerTest {
             throw new IOException(VoxyMcaStager.lastError());
         }
     }
+
+    @Test
+    void chunksPackedWithoutLightGetLightInTheStagedCopy() throws Exception {
+        Path worldRoot = tempDir.resolve("world");
+        Path regionFolder = worldRoot.resolve("region");
+        ChunkPos pos = new ChunkPos(1, 1);
+        CompoundTag chunk = new CompoundTag();
+        chunk.putString("Status", "minecraft:full");
+        chunk.putInt("xPos", 1);
+        chunk.putInt("zPos", 1);
+        CompoundTag air = new CompoundTag();
+        air.putString("Name", "minecraft:air");
+        net.minecraft.nbt.ListTag palette = new net.minecraft.nbt.ListTag();
+        palette.add(air);
+        CompoundTag states = new CompoundTag();
+        states.put("palette", palette);
+        CompoundTag section = new CompoundTag();
+        section.putByte("Y", (byte) 0);
+        section.put("block_states", states);
+        net.minecraft.nbt.ListTag sections = new net.minecraft.nbt.ListTag();
+        sections.add(section);
+        chunk.put("sections", sections);
+        LinearTestData.writeRegion(regionFolder.resolve("r.0.0.linear"), Map.of(pos, chunk));
+
+        assertEquals(VoxyMcaStager.StartResult.STARTED, VoxyMcaStager.start(worldRoot, regionFolder));
+        for (int i = 0; i < 200 && VoxyMcaStager.isRunning(); i++) Thread.sleep(50);
+        assertEquals(1, VoxyMcaStager.filesWritten());
+
+        Path staging = VoxyMcaStager.stagingDir(regionFolder);
+        try (RegionFile mca = IntercoolerRuntime.openVanillaRegionFile(staging.resolve("r.0.0.mca"), staging, false);
+             DataInputStream in = mca.getChunkDataInputStream(pos)) {
+            CompoundTag staged = NbtIo.read(in);
+            assertTrue(staged.getBooleanOr("isLightOn", false));
+            byte[] sky = staged.getListOrEmpty("sections").getCompoundOrEmpty(0).getByteArray("SkyLight").orElseThrow();
+            assertEquals((byte) 0xFF, sky[0]);
+        }
+    }
 }

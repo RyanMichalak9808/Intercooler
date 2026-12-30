@@ -1,9 +1,15 @@
 package com.ryanmichalak.intercooler.linear;
 
+import com.ryanmichalak.intercooler.HeapGauge;
 import com.ryanmichalak.intercooler.IntercoolerRuntime;
+import com.ryanmichalak.intercooler.voxyserver.ChunkRelight;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.storage.RegionFile;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -16,6 +22,11 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -34,6 +45,9 @@ public final class VoxyMcaStager {
     private static final String STATE_NAME = "intercooler-voxy-compat-state.properties";
     private static final int DEFAULT_BATCH_FILES = 4;
     private static final long DEFAULT_BATCH_BYTES = Long.MAX_VALUE;
+
+    /** Whether the dimension being staged has sky light. */
+    private static volatile boolean hasSky = true;
 
     private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
     private static volatile Thread worker;
@@ -58,6 +72,10 @@ public final class VoxyMcaStager {
     }
 
     public record CleanupResult(int deleted, int missing, int failed, boolean manifestDeleted) {}
+
+    public static void setHasSky(boolean value) {
+        hasSky = value;
+    }
 
     public static boolean isRunning() {
         return RUNNING.get();
@@ -390,11 +408,32 @@ public final class VoxyMcaStager {
                 StandardOpenOption.WRITE);
         recordBatchState(worldRoot, manifest, regionFolder, selection.lastPreparedFile(), selection.complete());
 
-        for (Path linearFile : batchFiles) {
-            if (Thread.currentThread().isInterrupted()) {
-                return;
+        // Working out light takes most of the time, so several regions are done at once.
+        // An unpacked region can take over 100 MB, so a small heap gets fewer.
+        int threads = (int) Math.max(1L, Math.min(4L, Math.min(Runtime.getRuntime().availableProcessors() / 2L,
+                HeapGauge.maxHeap() / (2L << 30))));
+        ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, "intercooler-voxy-stage");
+            t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY + 1);
+            return t;
+        });
+        try {
+            List<Callable<Void>> jobs = new ArrayList<>();
+            for (Path linearFile : batchFiles) {
+                jobs.add(() -> {
+                    stageOne(worldRoot, regionFolder, manifest, linearFile);
+                    return null;
+                });
             }
-            stageOne(worldRoot, regionFolder, manifest, linearFile);
+            for (Future<Void> done : pool.invokeAll(jobs)) done.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
+        } catch (ExecutionException e) {
+            throw new IOException("Staging failed: " + e.getCause(), e.getCause());
+        } finally {
+            pool.shutdownNow();
         }
 
         IntercoolerRuntime.LOGGER.info(
@@ -558,7 +597,7 @@ public final class VoxyMcaStager {
 
                     try (DataInputStream dis = linear.read(pos)) {
                         if (dis == null) continue;
-                        byte[] nbt = dis.readAllBytes();
+                        byte[] nbt = withLight(dis.readAllBytes());
                         try (DataOutputStream dos = mca.getChunkDataOutputStream(pos)) {
                             dos.write(nbt);
                         }
@@ -568,6 +607,25 @@ public final class VoxyMcaStager {
         } finally {
             LinearRegionFile.ALL_OPEN.remove(linear);
             linear.releaseChunkData();
+        }
+    }
+
+    /**
+     * Voxy draws chunks without light black, and worlds packed with {@code coldStripLight}
+     * have none. Works it out for the temporary copy only.
+     */
+    private static byte[] withLight(byte[] nbt) {
+        try {
+            CompoundTag chunk = NbtIo.read(new DataInputStream(new ByteArrayInputStream(nbt)));
+            if (!chunk.getStringOr("Status", "").endsWith("full")) return nbt;
+            if (!ChunkRelight.addMissingLight(chunk, hasSky)) return nbt;
+            chunk.putBoolean("isLightOn", true);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(nbt.length + (64 << 10));
+            NbtIo.write(chunk, new DataOutputStream(out));
+            return out.toByteArray();
+        } catch (IOException | RuntimeException e) {
+            IntercoolerRuntime.LOGGER.warn("[Intercooler] Could not work out light for a chunk, using it as it is: {}", e.toString());
+            return nbt;
         }
     }
 

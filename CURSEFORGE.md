@@ -192,7 +192,7 @@ Settings are in `config/intercooler-server.toml`, created on first start. They c
 ### Optional
 - **[Mod Menu](https://www.curseforge.com/minecraft/mc-mods/modmenu)**: change Intercooler's settings in game.
 - **[VoxyServer](https://modrinth.com/mod/voxyserver)** (1.2.5): `/voxyserver import existing all` reads Intercooler worlds directly, including chunks packed without light.
-- **[Voxy](https://modrinth.com/mod/voxy)**: distant LOD rendering. Use `/intercooler voxy-compat auto` to import your world.
+- **[Voxy](https://modrinth.com/mod/voxy)**: distant LOD rendering. Use `/intercooler voxy-compat auto` in singleplayer to load a whole pre-generated world into Voxy, including chunks packed without light.
 
 ### Not compatible
 - **LinearReader**: Intercooler is its replacement. Don't install both.

@@ -94,6 +94,7 @@ public final class VoxyCompatAutoImporter {
             Path regionFolder = DimensionType.getStorageFolder(level.dimension(), worldRoot).resolve("region");
 
             VoxyMcaStager.resetState(regionFolder);
+            VoxyMcaStager.setHasSky(level.dimensionType().hasSkyLight());
 
             if (FabricLoader.getInstance().isModLoaded("c2me-opts-accel-opencl")) {
                 post("[Intercooler] C2ME OpenCL is loaded. If world loading or Voxy import stalls, disable c2me-opts-accel-opencl and retry.");

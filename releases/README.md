@@ -4,7 +4,8 @@ Each release has its own folder. Inside it, a build that has several files (jar 
 
 Only the current release sits at the top of this folder. Every older release is in [`archived releases/`](archived%20releases/).
 
-- [`1.3.1/`](1.3.1/): Minecraft 26.1 to 26.4.1, one jar in `1.3.1/26.1-26.4/` (current)
+- [`1.3.2/`](1.3.2/): Minecraft 26.1 to 26.4.1, one jar in `1.3.2/26.1-26.4/` (current)
+- [`archived releases/1.3.1/`](archived%20releases/1.3.1/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.3.0/`](archived%20releases/1.3.0/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.2.0/`](archived%20releases/1.2.0/): Minecraft 26.1 to 26.4.1
 - [`archived releases/1.1.0/`](archived%20releases/1.1.0/): Minecraft 26.1 to 26.4.1
@@ -17,9 +18,22 @@ Only the current release sits at the top of this folder. Every older release is 
 - [`archived releases/1.0.1/`](archived%20releases/1.0.1/): Minecraft 26.3
 - [`archived releases/1.0.0/`](archived%20releases/1.0.0/): Minecraft 26.3
 
-## 1.3.1 – Clear View, for Minecraft 26.1 to 26.4.1 (current)
+## 1.3.2 – Long Memory, for Minecraft 26.1 to 26.4.1 (current)
 
-Download [`intercooler-1.3.1.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.3.1/26.1-26.4/intercooler-1.3.1.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.3.1.txt`](1.3.1/26.1-26.4/SHA256SUMS-1.3.1.txt).
+Download [`intercooler-1.3.2.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/1.3.2/26.1-26.4/intercooler-1.3.2.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.3.2.txt`](1.3.2/26.1-26.4/SHA256SUMS-1.3.2.txt).
+
+Changes since 1.3.1, all about [Voxy](https://modrinth.com/mod/voxy) in singleplayer:
+
+- **`/intercooler voxy-compat auto` works on worlds packed without light** (`coldStripLight`). Their distant terrain used to come out black. The light is now worked out while importing; the chunks on disk are not changed.
+- **Several regions are prepared at once** (up to 4, fewer on a small heap or few CPU cores).
+
+Use it once on a pre-generated world. Voxy only knows chunks that have been loaded near you, so when you fly faster than chunks load, the terrain behind you has holes. After the import Voxy has every generated chunk, whether you have been there or not.
+
+The file format is unchanged: 1.0.3 and newer can read what 1.3.2 writes.
+
+## 1.3.1 – Clear View, for Minecraft 26.1 to 26.4.1
+
+Download [`intercooler-1.3.1.jar`](https://github.com/RyanMichalak9808/Intercooler/raw/main/releases/archived%20releases/1.3.1/26.1-26.4/intercooler-1.3.1.jar) and put it in your `mods/` folder (replace the older Intercooler jar). The same file works on Minecraft 26.1, 26.1.1, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. Needs Fabric Loader 0.20.1+, Fabric API for your Minecraft version and **Java 25**. Server-side only. Check it against [`SHA256SUMS-1.3.1.txt`](archived%20releases/1.3.1/26.1-26.4/SHA256SUMS-1.3.1.txt).
 
 Changes since 1.3.0, all about `/voxyserver import existing`:
 
@@ -48,13 +62,13 @@ Download [`intercooler-1.2.0.jar`](https://github.com/RyanMichalak9808/Intercool
 Changes since 1.1.0, all about playing on a big pregenerated world:
 
 - **Open regions stay compressed in memory.** Loading one chunk used to unpack its whole region, 50 to 110 MB on a tall world, and dozens of those could fill the heap ("critical memory pressure", regions thrown out and read again moments later). Now only the chunks the game asks for are unpacked, and what it saves is compressed again in the background.
-- **Cold files are packed in small pieces** (`coldPieceMB`, 4 MB, replaces `coldSegmentMaxMB`), so loading a chunk unpacks one piece instead of the whole region. Files packed by older versions still load, just slower the first time. Run `/intercooler cold` once to re-split them. They get about 3% bigger.
+- **Cold files are packed in small pieces** (`coldPieceMB`, 4 MB, replaces `coldSegmentMaxMB`), so loading a chunk unpacks one piece instead of the whole region. Files packed by older versions still load, just slower the first time. Run `/intercooler cold` once to re-split them. They got about 3% bigger in a test on normal Minecraft terrain.
 - The memory limit for open regions now counts everything they hold and also applies to the most used ones. Regions stay open for 10 minutes instead of 45 seconds while there is room.
 - **Light is only stripped when you start a cold run yourself** (`coldStripLight`). Automatic runs used to strip it again after every visit, so the game relit and saved the same chunks over and over.
 - Backups of a region file are now a plain copy instead of being compressed again at zstd level 22.
 - Fixed: a region closed at the wrong moment could report a chunk as missing, or be saved with only the newest chunk in it.
 
-Measured on a scale 3 Terrain Diffusion world of 16,129 chunks, packed cold without light, with force-loaded chunks moving across it on a 4-core server with ZGC: live byte arrays on the heap (mostly region data) took 1,509 MB with 1.1.0 and 231 MB with 1.2.0. Chunks loaded about equally fast there, because 5 GB of heap was enough for both.
+Measured on 16,129 chunks of normal Minecraft terrain (an earlier version of this note wrongly said Terrain Diffusion terrain), packed cold without light, with force-loaded chunks moving across it on a 4-core server with ZGC: live byte arrays on the heap (mostly region data) took 1,509 MB with 1.1.0 and 231 MB with 1.2.0. Chunks loaded about equally fast there, because 5 GB of heap was enough for both.
 
 The file format is unchanged: 1.0.3 and newer can read what 1.2.0 writes.
 
