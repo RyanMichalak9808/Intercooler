@@ -188,6 +188,13 @@ only show up there.
 
 This needs Java 25. The jar is written to `build/libs/`.
 
+### Worlds must survive updates
+
+Region files written by any released version have to stay readable. `ReleasedFilesTest` opens files that came out of the
+released jars (`src/test/resources/released`), changes and repacks them, and compares every byte, on every build. When a
+release changes what is written to disk, keep the old reader and add files made with that release's jar; never regenerate
+or delete one.
+
 ## AI disclaimer
 
 LinearReader was written with AI help, and Intercooler's changes were also written with AI.
