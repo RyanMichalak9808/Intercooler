@@ -7,9 +7,8 @@ Fabric world compression mod, one jar for Minecraft 26.1 to 26.4.1, Java 25. For
 - Boot the jar on every version: `tools/check-minecraft-versions.py <jar> <workdir> [--c2me] [versions]` (list in `gradle/minecraft-versions.txt`).
 - Releases go in `releases/<version>/26.1-26.4/`.
 
-## Code map (`src/main/java/com/ryanmichalak/intercooler/`)
-- `linear/`: region format, hot and cold tiers. `command/`: `/intercooler`. `config/`: settings.
-- `voxy/`, `voxyserver/`: LOD import; the VoxyServer mixins only apply when that mod is present and its code matches.
+## Where things are
+Read `CODE_MAP.md` first: which files to open for which change, key couplings, and what not to reread.
 
 ## Traps
 - Built-in dictionaries (`IcDictionaries.BUILTIN`) are append only.
